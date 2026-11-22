@@ -429,15 +429,24 @@ pub fn build_cache(
 ) -> Result<SnapshotCache> {
     use ed25519_dalek::Signer;
 
-    // Serve the newest canonical-confirmed sealed checkpoint (receivers can
-    // verify it against the chain), else the newest sealed one (only
-    // receivers running `experimental_skip_anchor_verify` accept that).
+    // Serve the newest canonical-confirmed daily checkpoint that can no
+    // longer be contested — a canonical witness a full SC finality window
+    // above it — because receivers (l2-node 0.154.0+) import a snapshot
+    // irreversibly and accept only such a height (spec 03, spec 11 §1.1;
+    // spec 12 §2.9a). Else the newest SETTLED daily one, else the newest
+    // canonical DAILY one, else the newest canonical one (older receivers accept it;
+    // newer ones fall back to a chain scan),
+    // else the newest sealed one (only receivers running
+    // `experimental_skip_anchor_verify` accept that).
     let canonical = storage.canonical_state_checkpoint_heights()?;
     let sealed = storage.state_checkpoint_heights()?;
-    let block_height = canonical
-        .last()
-        .or(sealed.last())
-        .copied()
+    let daily = crate::chain::sc_views::TRUST_BOUNDARY_BLOCKS;
+    let block_height = storage
+        .final_canonical_state_checkpoint_height()?
+        .or(storage.settled_canonical_state_checkpoint_height()?)
+        .or(canonical.iter().rev().find(|h| **h % daily == 0).copied())
+        .or(canonical.last().copied())
+        .or(sealed.last().copied())
         .context("no sealed state checkpoint yet — nothing to serve")?;
     let header = storage
         .load_state_checkpoint_header(block_height)?

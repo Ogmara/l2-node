@@ -388,7 +388,7 @@ td { padding: 8px; border-bottom: 1px solid var(--border); }
       </div>
       <div style="margin-top:12px">
         <button id="anch-pause-btn" onclick="pauseNodeOnChain()" disabled style="background:transparent;border:1px solid var(--yellow);color:var(--yellow);padding:6px 12px;border-radius:4px;font-size:0.85em;cursor:pointer;opacity:0.5">Pause node</button>
-        <button id="anch-resume-btn" onclick="resumeNodeOnChain()" disabled style="background:transparent;border:1px solid var(--green);color:var(--green);padding:6px 12px;border-radius:4px;font-size:0.85em;margin-left:8px;cursor:pointer;opacity:0.5">Resume node</button>
+        <button id="anch-resume-btn" title="Paused time does not count toward contest tenure (SC 0.12.0) - resume promptly after maintenance" onclick="resumeNodeOnChain()" disabled style="background:transparent;border:1px solid var(--green);color:var(--green);padding:6px 12px;border-radius:4px;font-size:0.85em;margin-left:8px;cursor:pointer;opacity:0.5">Resume node</button>
         <span id="anch-pause-status" style="margin-left:12px;color:var(--fg2)"></span>
       </div>
       <div id="anch-pause-error" style="margin-top:8px;color:var(--red)"></div>
@@ -419,14 +419,17 @@ td { padding: 8px; border-bottom: 1px solid var(--border); }
     <div class="card" id="anch-divergence-network-card" style="margin-top:16px;display:none;border:1px solid var(--yellow)">
       <h3>Network divergence history <span id="anch-div-net-height" style="color:var(--fg2);font-size:0.7em;font-weight:normal;margin-left:8px"></span></h3>
       <p style="margin-top:8px;line-height:1.5;font-size:0.92em;color:var(--fg2)">
-        The smart contract reports the latest canonical height is in
-        escalated quorum (spec 12 §2.8). This is a network-level event
+        The smart contract reports the latest canonical height is
+        contested (spec 12 §2.8). This is a network-level event
         observed from the chain — it is independent of whether this
-        node contributed to the divergence. Resolution is automatic
-        per the deterministic tiebreak rule (spec 12 §2.9).
+        node contributed to the divergence. The contest closes 24 h
+        after it started; then the root with strictly the most votes
+        from nodes with 7 days of anchoring history wins, and a tie
+        leaves the height disputed with no root
+        (spec 12 §2.9a).
       </p>
       <table style="width:100%;margin-top:8px;font-size:0.93em">
-        <tr><td style="color:var(--fg2);width:230px">Escalated threshold</td><td id="anch-div-threshold">--</td></tr>
+        <tr><td style="color:var(--fg2);width:230px">Escalated threshold (informational)</td><td id="anch-div-threshold">--</td></tr>
       </table>
     </div>
   </div>

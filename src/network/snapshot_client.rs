@@ -1029,11 +1029,16 @@ pub async fn run_bootstrap(
             .timeout(std::time::Duration::from_secs(15))
             .build()
             .context("building HTTP client for Klever anchor verify")?;
+        // A snapshot is imported irreversibly and never re-validated, so it
+        // must come from a height that can no longer be contested: at least
+        // a full SC finality window old (or a closed contest) — not merely
+        // settled (security audit 2026-11-22, round 6, W2).
         let canonical = match crate::chain::sc_views::get_final_canonical_anchor(
             &http,
             klever_node_url,
             contract_address,
             cutoff_height,
+            crate::chain::sc_views::SC_FINALITY_WINDOW_BLOCKS,
         )
         .await
         {

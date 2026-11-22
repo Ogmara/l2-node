@@ -13,7 +13,7 @@
 //! 3. Sign raw hash bytes with Ed25519
 //! 4. Broadcast via POST /transaction/broadcast
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -36,6 +36,12 @@ use crate::storage::schema::state_keys;
 /// At a 1-hour anchor interval, 1000 entries ≈ 42 days of unresolved
 /// divergence before the oldest get pruned (logged at warn).
 const MAX_DIVERGENCE_OBSERVED: usize = 1000;
+
+/// Cap on `matched_watch` — heights whose root matched the canonical one
+/// but that can still be contested (younger than the SC finality window).
+/// At a 1-hour interval about 24 are live at a time; 200 bounds memory and
+/// RPCs if the chain stalls.
+const MAX_MATCHED_WATCH: usize = 200;
 
 /// A submission this node made that has not yet been observed reaching
 /// (or failing to reach) canonical status on-chain. The divergence
@@ -80,12 +86,34 @@ pub type GovernanceSubmitSender = tokio::sync::mpsc::Sender<GovernanceSubmitRequ
 /// queries `getCanonicalAnchor` for each. 5 minutes is well below
 /// the default 1-hour anchor interval, fast enough that an alert
 /// fires within a few minutes of a real divergence, and slow enough
-/// that the Klever RPC load is bounded (~12 walks/hour × ≤ 100
-/// entries = ≤ 1200 view calls/hour worst-case per node).
+/// that the Klever RPC load is bounded: per walk, up to 2 chain-tip reads,
+/// ≤ 100 pending entries × ≤ 3 views (the extra ones only for entries a
+/// full finality window old), ≤ 200 matched-watch entries × 1 view (~24 in
+/// steady state at a 1 h interval) and ≤ 1 000 divergent heights × ≤ 3
+/// views (normally none). Steady state is a few dozen calls per walk;
+/// the worst case is bounded by these caps.
 const DIVERGENCE_CHECK_INTERVAL: Duration = Duration::from_secs(300);
 
 /// How often the anchoring loop looks for a newly sealed checkpoint.
 const SEAL_POLL_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Which sealed height to submit next: the LOWEST unsubmitted daily trust
+/// boundary (`sc_views::TRUST_BOUNDARY_BLOCKS`) if one is pending, else the
+/// newest sealed height above `last`. Verifiers trust only daily roots with
+/// at least three tenured votes (l2-node 0.154.0), and the SC's per-anchorer
+/// floor is monotonic — so after a restart or a failed broadcast, jumping
+/// straight to the newest height would skip that day's daily boundary for
+/// good, and on a small fleet one skipped vote leaves the day without a
+/// trusted root. Submitting the daily one first keeps both submittable.
+fn pick_anchor_height(sealed: &[u64], last: u64) -> Option<u64> {
+    let trust = crate::chain::sc_views::TRUST_BOUNDARY_BLOCKS;
+    sealed
+        .iter()
+        .copied()
+        .filter(|h| *h > last && *h % trust == 0)
+        .min()
+        .or_else(|| sealed.iter().copied().filter(|h| *h > last).max())
+}
 
 /// Outcome of one anchoring attempt.
 enum AnchorOutcome {
@@ -123,12 +151,24 @@ pub struct StateAnchorer {
     /// `canonical_count` field.
     canonical_counter: Arc<AtomicU64>,
     /// Heights where we observed a mismatch against the on-chain
-    /// canonical and which have not yet been resolved via hybrid
-    /// escalation. Polled each tick via `isDivergenceEscalated`; when
+    /// canonical and which have not yet been resolved by a closed
+    /// contest (SC 0.12.0) or dropped as uncontestable/disputed. Polled each tick via `isDivergenceEscalated`; when
     /// the SC reports escalation, the watcher fires the
     /// `anchor_divergence_resolved` info alert and removes the entry.
     /// Capped at `MAX_DIVERGENCE_OBSERVED` (oldest dropped on overflow).
     divergence_observed: HashSet<u64>,
+    /// Heights whose root matched the on-chain canonical one and were marked
+    /// canonical-confirmed, kept until they are a full SC finality window
+    /// old: until then the height can still be escalated (SC 0.12.0), and a
+    /// takeover of a root we matched must be noticed — alert, drop the
+    /// canonical mark so it is no longer served, and track it as divergent.
+    /// Capped at `MAX_MATCHED_WATCH` (oldest dropped).
+    matched_watch: BTreeSet<u64>,
+    /// Matched daily heights already reported as UNTRUSTED (their root holds
+    /// fewer than 3 tenured votes or under 2/3 of the tenured votes at the
+    /// height), so the warning fires once per height. Pruned together with
+    /// `matched_watch`.
+    untrusted_reported: HashSet<u64>,
     /// Optional sender for one-shot event alerts (resolved divergence).
     /// `None` when the operator runs with `alerts.enabled = false` —
     /// in that case the watcher logs but does not fire alerts.
@@ -179,6 +219,8 @@ impl StateAnchorer {
             divergence_counter,
             canonical_counter,
             divergence_observed: HashSet::new(),
+            matched_watch: BTreeSet::new(),
+            untrusted_reported: HashSet::new(),
             alert_event_tx,
             klever_health,
         })
@@ -302,7 +344,7 @@ impl StateAnchorer {
     async fn check_divergence(&mut self) {
         // Phase 2 (v0.44.0): first walk previously-divergent heights to
         // see if the SC has now entered escalated mode and produced a
-        // resolution (escalated quorum OR §2.9 tiebreak). Fires the
+        // final result (contest closed, SC 0.12.0 — winner or disputed). Fires the
         // `anchor_divergence_resolved` info alert for each newly-
         // resolved entry. Bounded by `MAX_DIVERGENCE_OBSERVED` —
         // entries that stay unresolved indefinitely are pruned LIFO
@@ -312,6 +354,14 @@ impl StateAnchorer {
         if self.pending_submissions.is_empty() {
             return;
         }
+        // Chain tip, once per tick (gates the disputed check below) — the
+        // Klever node's own nonce, the same clock the SC's finality window
+        // uses; NOT the SC submission watermark, which a pre-0.12.0
+        // contract let anyone push past the tip. 0 on error → no disputed
+        // checks this tick.
+        let tip = crate::chain::sc_views::get_node_nonce(&self.http, &self.klever.node_url)
+            .await
+            .unwrap_or(0);
         // Drain into a new deque, push-back the ones we keep.
         let drained: Vec<PendingSubmission> = self.pending_submissions.drain(..).collect();
         let mut keep: VecDeque<PendingSubmission> = VecDeque::with_capacity(drained.len());
@@ -329,9 +379,8 @@ impl StateAnchorer {
                     // trustworthy as-is for a NON-escalated height (Phase 1
                     // base quorum, permanent once reached). For an escalated
                     // height it may be the §2.9 tiebreak's PROVISIONAL
-                    // preview, which can still be overridden by real
-                    // escalated-quorum agreement on a different root during
-                    // the 24h grace window. Check finality before judging a
+                    // preview, which can still change while the 24 h contest
+                    // is open (SC 0.12.0: decided only when it closes). Check finality before judging a
                     // match/divergence on it, rather than committing to a
                     // (possibly wrong) verdict and dropping the height.
                     //
@@ -378,7 +427,7 @@ impl StateAnchorer {
                                 // Keep waiting rather than judge on it.
                                 debug!(
                                     block_height = sub.block_height,
-                                    "height is escalated but not yet finalized (grace window/awaiting quorum) — deferring divergence judgment"
+                                    "height is escalated and its contest is still open — deferring divergence judgment"
                                 );
                                 keep.push_back(sub);
                                 continue;
@@ -413,6 +462,12 @@ impl StateAnchorer {
                             block_height = sub.block_height,
                             "Anchor canonicalized — our root matches"
                         );
+                        if !escalated {
+                            self.matched_watch.insert(sub.block_height);
+                            while self.matched_watch.len() > MAX_MATCHED_WATCH {
+                                self.matched_watch.pop_first();
+                            }
+                        }
                     } else {
                         let consecutive =
                             self.divergence_counter.fetch_add(1, Ordering::Relaxed) + 1;
@@ -437,8 +492,62 @@ impl StateAnchorer {
                     // Either way: this height has a definitive answer. Drop.
                 }
                 Ok(None) => {
-                    // Not yet canonicalized; keep waiting.
-                    keep.push_back(sub);
+                    // No root: not yet canonicalized, a contest still tied
+                    // while open, or — SC 0.12.0 — a closed contest whose
+                    // top vote count is tied (disputed: it will never have a
+                    // root). Our root did not win a disputed height, so it
+                    // counts as a divergence; anything else keeps waiting.
+                    // A contest closes 24 h after escalation, which is after
+                    // the submission, so only ask once the chain tip is a
+                    // full finality window past this height
+                    // (one extra RPC per old entry, not per entry). An older
+                    // contract without `isAnchorDisputed` errors → keep
+                    // waiting, as before.
+                    if tip < sub.block_height.saturating_add(crate::chain::sc_views::SC_FINALITY_WINDOW_BLOCKS) {
+                        keep.push_back(sub);
+                        continue;
+                    }
+                    match crate::chain::sc_views::is_anchor_disputed(
+                        &self.http,
+                        &self.klever.node_url,
+                        &self.klever.contract_address,
+                        sub.block_height,
+                    )
+                    .await
+                    {
+                        Ok(true) => {
+                            let consecutive =
+                                self.divergence_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                            warn!(
+                                block_height = sub.block_height,
+                                ours = %sub.our_root,
+                                consecutive,
+                                "ANCHOR DISPUTED: contest closed with tied vote counts — this height has no canonical root"
+                            );
+                        }
+                        Ok(false) => {
+                            // Past the finality window with no root and no
+                            // dispute: if it never escalated it can never
+                            // reach quorum any more (SC 0.12.0) — stop
+                            // polling it. An escalated one may still be an
+                            // open contest; keep it.
+                            match crate::chain::sc_views::is_divergence_escalated(
+                                &self.http,
+                                &self.klever.node_url,
+                                &self.klever.contract_address,
+                                sub.block_height,
+                            )
+                            .await
+                            {
+                                Ok(false) => warn!(
+                                    block_height = sub.block_height,
+                                    "Anchor height never reached quorum and is past the SC finality window — no longer tracked"
+                                ),
+                                _ => keep.push_back(sub),
+                            }
+                        }
+                        Err(_) => keep.push_back(sub),
+                    }
                 }
                 Err(e) => {
                     debug!(
@@ -453,8 +562,8 @@ impl StateAnchorer {
         self.pending_submissions = keep;
     }
 
-    /// Walk `divergence_observed` and check each height for hybrid-
-    /// escalation resolution. Fires `anchor_divergence_resolved` (info)
+    /// Walk `divergence_observed` and check each height for a final
+    /// on-chain result. Fires `anchor_divergence_resolved` (info)
     /// for each newly-resolved entry and removes it from the set.
     /// Skipped silently when no entries are tracked (the common case
     /// in a healthy network).
@@ -464,8 +573,8 @@ impl StateAnchorer {
     /// `get_canonical_anchor`. The latter starts returning the §2.9
     /// tiebreak's PROVISIONAL preview the instant a height escalates —
     /// well before the `TIEBREAK_GRACE_PERIOD_SECS` (24h, SC 0.6.0)
-    /// window closes, and that preview can still be overridden by real
-    /// escalated-quorum agreement on a different root during the window.
+    /// window closes, and that preview can still change until the contest
+    /// closes (SC 0.12.0).
     /// Before 0.7.0 this function treated the provisional preview as a
     /// settled resolution — firing the "resolved" alert and dropping the
     /// height from tracking — so a later flip to a different canonical
@@ -473,10 +582,19 @@ impl StateAnchorer {
     /// a height simply stays tracked (silently, correctly) until it is
     /// genuinely resolved.
     async fn poll_divergence_resolutions(&mut self) {
-        if self.divergence_observed.is_empty() {
+        if self.divergence_observed.is_empty() && self.matched_watch.is_empty() {
             return;
         }
         let heights: Vec<u64> = self.divergence_observed.iter().copied().collect();
+        // Chain tip (Klever node nonce, not the SC watermark — see
+        // `check_divergence`), once per poll: a non-escalated height a full
+        // finality window behind it can never escalate any more (SC 0.12.0,
+        // spec 12 §2.8a), so it is dropped instead of polled until evicted.
+        // 0 on error → nothing is pruned this round.
+        let tip = crate::chain::sc_views::get_node_nonce(&self.http, &self.klever.node_url)
+            .await
+            .unwrap_or(0);
+        self.poll_matched_watch(tip).await;
         for height in heights {
             // Is this height now in escalated mode? If not, leave it
             // tracked — the SC's `divergence_escalated` flag is
@@ -497,6 +615,10 @@ impl StateAnchorer {
                 }
             };
             if !escalated {
+                if tip >= height.saturating_add(crate::chain::sc_views::SC_FINALITY_WINDOW_BLOCKS) {
+                    self.divergence_observed.remove(&height);
+                    debug!(height, "divergent height is past the SC finality window un-contested — no longer tracked");
+                }
                 continue;
             }
             // Escalated. Fetch the MATERIALIZED resolution only — `None`
@@ -512,29 +634,157 @@ impl StateAnchorer {
             .await
             {
                 Ok(Some(c)) => c,
-                Ok(None) => continue, // Still provisional (grace window open) — wait.
+                Ok(None) => {
+                    // Still open — or, SC 0.12.0, closed DISPUTED (tied
+                    // vote counts): that one never gets a root, so report
+                    // it and stop tracking. An older contract errors here →
+                    // keep waiting.
+                    if let Ok(true) = crate::chain::sc_views::is_anchor_disputed(
+                        &self.http,
+                        &self.klever.node_url,
+                        &self.klever.contract_address,
+                        height,
+                    )
+                    .await
+                    {
+                        self.divergence_observed.remove(&height);
+                        warn!(height, "A previously-divergent height closed DISPUTED (tied vote counts) — it has no canonical root");
+                        self.fire_event_alert(
+                            AlertType::AnchorDivergenceResolved,
+                            format!(
+                                "Height {} closed disputed on-chain: tied vote counts, no canonical root (spec 12 §2.9a).",
+                                height
+                            ),
+                        );
+                    }
+                    continue;
+                }
                 Err(e) => {
                     debug!(error = %e, height, "getEscalatedCanonical failed during resolution poll");
                     continue;
                 }
             };
-            // Genuinely resolved (escalated_canonical materialized on-chain).
-            // Remove from tracking and fire the info alert. Note: we don't
-            // know from views alone whether resolution was via
-            // escalated_quorum (kind=1) or tiebreak (kind=2); both look
-            // identical (escalated_canonical is set). The alert message
-            // keeps to the observability framing.
+            // Final (SC 0.12.0: the contest closed, or `resolveTiebreak`
+            // stored it). Remove from tracking and fire the info alert.
             self.divergence_observed.remove(&height);
+            // If our sealed root won (e.g. a matched height whose takeover
+            // failed), restore its canonical-confirmed mark; the mark
+            // function itself only marks a checkpoint whose root matches.
+            if let Err(e) = self.storage.mark_state_checkpoint_canonical(height, &canonical) {
+                warn!(height, error = %e, "Failed to re-mark a resolved checkpoint canonical");
+            }
             info!(
                 height,
                 canonical = %canonical,
-                "Hybrid quorum resolved a previously-divergent height"
+                "A previously-divergent height was resolved on-chain"
             );
             self.fire_event_alert(
                 AlertType::AnchorDivergenceResolved,
                 format!(
-                    "Height {} resolved on-chain via hybrid quorum. Canonical root: {}",
+                    "Height {} resolved on-chain (contest closed). Canonical root: {}",
                     height, canonical
+                ),
+            );
+        }
+    }
+
+    /// Re-check heights whose root we matched while they can still be
+    /// contested (SC 0.12.0): one `isDivergenceEscalated` call each. A
+    /// height a full finality window behind the chain tip can no longer
+    /// escalate and is dropped. The watch is in memory only: heights matched
+    /// before a restart are not re-watched (their divergence would still be
+    /// seen by other nodes and by `isAnchorDisputed` readers). An escalated one is a takeover
+    /// attempt on a root we confirmed: warn, drop its canonical mark (so it
+    /// is no longer served as canonical-confirmed) and hand it to
+    /// `divergence_observed`, which reports the final result, and fire an
+    /// `anchor_untrusted` event.
+    async fn poll_matched_watch(&mut self, tip: u64) {
+        let heights: Vec<u64> = self.matched_watch.iter().copied().collect();
+        self.untrusted_reported.retain(|h| self.matched_watch.contains(h));
+        for height in heights {
+            if tip >= height.saturating_add(crate::chain::sc_views::SC_FINALITY_WINDOW_BLOCKS) {
+                self.matched_watch.remove(&height);
+                self.untrusted_reported.remove(&height);
+                continue;
+            }
+            match crate::chain::sc_views::is_divergence_escalated(
+                &self.http,
+                &self.klever.node_url,
+                &self.klever.contract_address,
+                height,
+            )
+            .await
+            {
+                Ok(true) => {
+                    self.matched_watch.remove(&height);
+                    if let Err(e) = self.storage.unmark_state_checkpoint_canonical(height) {
+                        warn!(height, error = %e, "Failed to drop the canonical mark of a contested height");
+                    }
+                    let consecutive = self.divergence_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                    // The divergence counter alone would not alert (matches
+                    // reset it), so fire a one-shot event; the final result
+                    // is reported by `divergence_observed`.
+                    warn!(
+                        height,
+                        consecutive,
+                        "ANCHOR CONTESTED: a height whose root we matched has been escalated on-chain; decided when its 24 h contest closes"
+                    );
+                    self.fire_event_alert(
+                        AlertType::AnchorUntrusted,
+                        format!(
+                            "Height {height}, whose root matched ours, is contested on-chain; it is untrusted until its 24 h contest closes (spec 12 §2.9a)."
+                        ),
+                    );
+                    self.track_observed_divergence(height);
+                }
+                Ok(false) => self.check_matched_daily_trust(height, tip).await,
+                Err(e) => debug!(error = %e, height, "isDivergenceEscalated failed for a matched height; will retry"),
+            }
+        }
+    }
+
+    /// For a settled DAILY height whose root matched ours: would verifiers
+    /// trust it (≥ 3 tenured votes and ≥ 2/3 of all tenured votes at the
+    /// height)? If not, colluders are silently denying trust — e.g. by
+    /// voting junk roots with tenured nodes, which needs no contest and so
+    /// raises no other signal (security audit 2026-11-22, round 7, W1).
+    /// Warn and fire one `anchor_untrusted` event per height. Re-checked
+    /// every tick while the height is watched, since dissenting votes can
+    /// arrive late.
+    async fn check_matched_daily_trust(&mut self, height: u64, tip: u64) {
+        use crate::chain::sc_views as v;
+        if height % v::TRUST_BOUNDARY_BLOCKS != 0
+            || tip < height.saturating_add(v::ANCHOR_SETTLE_BLOCKS)
+            || self.untrusted_reported.contains(&height)
+        {
+            return;
+        }
+        let Ok(Some(header)) = self.storage.load_state_checkpoint_header(height) else {
+            return;
+        };
+        let root = hex::encode(header.state_root);
+        let (url, sc) = (&self.klever.node_url, &self.klever.contract_address);
+        let (Ok(tenured), Ok(total)) = (
+            v::get_eligible_agreement_count(&self.http, url, sc, height, &root).await,
+            v::get_tenured_votes_at(&self.http, url, sc, height).await,
+        ) else {
+            return; // transport error (or an older contract): retry next tick
+        };
+        if !v::tenured_quorum_holds(tenured, total) {
+            self.untrusted_reported.insert(height);
+            warn!(
+                height,
+                tenured,
+                total,
+                "ANCHOR UNTRUSTED: our daily root is canonical but lacks tenured quorum (≥ 3 and ≥ 2/3 of tenured votes) — verifiers will refuse it"
+            );
+            // A one-shot event: the consecutive-divergence counter would not
+            // do — every matched anchor resets it, so a daily signal never
+            // reaches its threshold (code audit round 8, W1).
+            self.fire_event_alert(
+                AlertType::AnchorUntrusted,
+                format!(
+                    "Daily height {height}: our root is canonical but holds {tenured} of {total} tenured votes — verifiers need ≥ 3 and ≥ 2/3, so they refuse it (spec 12 §2.9a)."
                 ),
             );
         }
@@ -763,20 +1013,19 @@ impl StateAnchorer {
         }
     }
 
-    /// Submit the newest sealed checkpoint above the last submission: build
-    /// TX, sign, broadcast. On success the (block_height, our_root) tuple is
+    /// Submit the next sealed checkpoint above the last submission (see
+    /// [`pick_anchor_height`]): build TX, sign, broadcast. On success the (block_height, our_root) tuple is
     /// pushed onto `pending_submissions` so the divergence watcher can later
     /// resolve it against the on-chain canonical anchor.
     async fn perform_anchor(&mut self) -> Result<AnchorOutcome> {
         let last = self.last_anchor_height();
-        let Some(block_height) = self
-            .storage
-            .state_checkpoint_heights()
-            .context("listing sealed checkpoints")?
-            .into_iter()
-            .filter(|h| *h > last)
-            .max()
-        else {
+        let Some(block_height) = pick_anchor_height(
+            &self
+                .storage
+                .state_checkpoint_heights()
+                .context("listing sealed checkpoints")?,
+            last,
+        ) else {
             return Ok(AnchorOutcome::NothingNew);
         };
         let header = self
@@ -815,12 +1064,19 @@ impl StateAnchorer {
         let tx_hash_hex = match self.submit_signed_sc_invoke(&call_data).await {
             Ok(h) => h,
             Err(e) => {
-                // The SC refuses a height at or below this anchorer's floor
-                // or one it already submitted (e.g. state lost across a
-                // restart): that height is done — move past it instead of
-                // retrying it forever.
+                // The SC refuses a height at or below this anchorer's floor,
+                // one it already submitted (e.g. state lost across a
+                // restart), one past its finality window, or an escalated
+                // height whose contest has closed (SC 0.12.0, spec 12
+                // §2.8a/§2.9a): that height is done — move past it instead
+                // of retrying it forever.
                 let msg = format!("{e:#}");
-                if msg.contains("already submitted for this height") || msg.contains("must be greater than this anchorer") {
+                if msg.contains("already submitted for this height")
+                    || msg.contains("must be greater than this anchorer")
+                    || msg.contains("past the finality window")
+                    || msg.contains("contest for this height is closed")
+                    || msg.contains("must be an anchor boundary")
+                {
                     warn!(block_height, error = %msg, "SC refuses this height for our anchorer — marking it done");
                     self.set_last_anchor_height(block_height);
                     return Ok(AnchorOutcome::NothingNew);
@@ -1406,5 +1662,26 @@ mod tests {
         assert_eq!(parts[4], "14");   // channel_count 20 (already even)
         assert_eq!(parts[5], "0b");   // user_count 11 (padded to even)
         assert_eq!(parts[6], hex::encode("TestNode123".as_bytes()));
+    }
+}
+
+#[cfg(test)]
+mod pick_anchor_height_tests {
+    use super::*;
+
+    const D: u64 = crate::chain::sc_views::TRUST_BOUNDARY_BLOCKS * 10;
+
+    #[test]
+    fn newest_sealed_height_when_no_daily_boundary_is_pending() {
+        assert_eq!(pick_anchor_height(&[D + 900, D + 1_800], D), Some(D + 1_800));
+        assert_eq!(pick_anchor_height(&[D, D + 900], D + 900), None);
+    }
+
+    #[test]
+    fn a_pending_daily_boundary_goes_first() {
+        // Restart/retry: both D and D + 900 are sealed and unsubmitted.
+        assert_eq!(pick_anchor_height(&[D - 900, D, D + 900], D - 900), Some(D));
+        // Then the newest one.
+        assert_eq!(pick_anchor_height(&[D - 900, D, D + 900], D), Some(D + 900));
     }
 }

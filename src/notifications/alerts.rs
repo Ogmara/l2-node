@@ -81,6 +81,12 @@ pub enum AlertType {
     /// `anchorDivergenceResolved` event. Observability signal — no
     /// action required (spec 12 §5.4, l2-node 0.44.0+).
     AnchorDivergenceResolved,
+    /// A height whose root this node matched is not trusted by verifiers
+    /// (SC 0.12.0 / l2-node 0.154.0): its daily root lacks tenured quorum
+    /// (≥ 3 tenured votes and ≥ 2/3 of the tenured votes at the height), or
+    /// it has been contested on-chain. One event per height. Fires daily in
+    /// a network's first 7 days and while fewer than 3 tenured nodes vote.
+    AnchorUntrusted,
     ScSyncBehind,
     HighRateLimitTriggers,
     FailedSignatureSpike,
@@ -138,6 +144,7 @@ impl AlertType {
             | AlertType::DiskUsageHigh
             | AlertType::MemoryUsageHigh
             | AlertType::AnchorOverdue
+            | AlertType::AnchorUntrusted
             | AlertType::ScSyncBehind
             | AlertType::PublishFailedInsufficientPeers
             | AlertType::GovernanceProposalExecuteFundsBlocked => AlertSeverity::Warning,
@@ -160,6 +167,7 @@ impl AlertType {
             AlertType::AnchorOverdue => "State anchor overdue",
             AlertType::AnchorDivergence => "State root diverged from canonical",
             AlertType::AnchorDivergenceResolved => "Anchor divergence resolved on-chain",
+            AlertType::AnchorUntrusted => "Anchored root not trusted by verifiers",
             AlertType::ScSyncBehind => "SC sync falling behind",
             AlertType::HighRateLimitTriggers => "High rate-limit trigger count",
             AlertType::FailedSignatureSpike => "Failed signature verification spike",
@@ -185,6 +193,7 @@ impl AlertType {
             AlertType::AnchorOverdue => "anchor_overdue",
             AlertType::AnchorDivergence => "anchor_divergence",
             AlertType::AnchorDivergenceResolved => "anchor_divergence_resolved",
+            AlertType::AnchorUntrusted => "anchor_untrusted",
             AlertType::ScSyncBehind => "sc_sync_behind",
             AlertType::HighRateLimitTriggers => "high_rate_limits",
             AlertType::FailedSignatureSpike => "high_failed_sigs",

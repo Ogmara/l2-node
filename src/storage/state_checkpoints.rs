@@ -35,8 +35,11 @@ use super::rocks::Storage;
 use super::schema::cf;
 use crate::crypto::merkle::{compute_root, hash_leaf, SUBTREE_COUNT};
 
-/// Sealed heights kept, besides the newest canonical-confirmed one.
-pub const MAX_STATE_CHECKPOINTS: usize = 4;
+/// Sealed heights kept, besides the newest canonical-confirmed one. Six
+/// (was four until 0.154.0): slack so a settled canonical checkpoint
+/// (`settled_canonical_state_checkpoint_height`) and its witness are still
+/// on disk when canonical marks arrive late.
+pub const MAX_STATE_CHECKPOINTS: usize = 6;
 
 const HEADER_PREFIX: u8 = b'h';
 const SUBTREE_PREFIX: u8 = b's';
@@ -222,7 +225,9 @@ fn decode_subtree(raw: &[u8]) -> Result<SubtreeCheckpoint> {
 impl Storage {
     /// Persist the checkpoint sealed at `block_height` and prune: keep the
     /// newest [`MAX_STATE_CHECKPOINTS`] heights plus the newest
-    /// canonical-confirmed one. Header and subtrees go in one batch, so a
+    /// canonical-confirmed one, the two newest canonical-confirmed ones at a
+    /// daily trust boundary, and the three newest daily ones regardless of
+    /// their mark. Header and subtrees go in one batch, so a
     /// header never exists without its data. Re-storing a height clears its
     /// canonical mark (the root may differ now).
     pub fn store_state_checkpoint(&self, block_height: u64, cp: &StateCheckpoint) -> Result<()> {
@@ -242,13 +247,35 @@ impl Storage {
             heights.push(block_height);
         }
         heights.sort_unstable_by(|a, b| b.cmp(a));
-        let keep_canonical = self
+        let canonical_heights: Vec<u64> = self
             .canonical_state_checkpoint_heights()?
             .into_iter()
             .filter(|h| *h != block_height)
-            .max();
+            .collect();
+        let keep_canonical = canonical_heights.iter().copied().max();
+        // Also keep canonical checkpoints at daily trust boundaries:
+        // receivers only verify those (l2-node 0.154.0), so they are what
+        // snapshots and default proofs serve, and at short intervals they
+        // are older than the newest `MAX_STATE_CHECKPOINTS` heights.
+        // The TWO newest: the newer one becomes the settled pick only once a
+        // witness checkpoint ~3 h above it is canonical, and until then the
+        // previous day's must still be there to serve.
+        let mut daily: Vec<u64> = canonical_heights
+            .iter()
+            .copied()
+            .filter(|h| *h % crate::chain::sc_views::TRUST_BOUNDARY_BLOCKS == 0)
+            .collect();
+        daily.sort_unstable_by(|a, b| b.cmp(a));
+        daily.truncate(2);
+        // And the three newest DAILY sealed checkpoints, marked or not: a
+        // contested daily height is unmarked (or never marked, if it was
+        // front-run) until its contest closes — up to ~48 h after the
+        // boundary — and the honest win can only be re-marked and served if
+        // its checkpoint still exists (round 5, W1).
+        let trust = crate::chain::sc_views::TRUST_BOUNDARY_BLOCKS;
+        let recent_daily: Vec<u64> = heights.iter().copied().filter(|h| *h % trust == 0).take(3).collect();
         for old in heights.iter().skip(MAX_STATE_CHECKPOINTS) {
-            if Some(*old) == keep_canonical {
+            if Some(*old) == keep_canonical || daily.contains(old) || recent_daily.contains(old) {
                 continue;
             }
             batch.delete_cf(&handle, header_key(*old));
@@ -303,6 +330,13 @@ impl Storage {
         }
     }
 
+    /// Drop the canonical mark of `block_height` (the checkpoint stays): the
+    /// height's on-chain answer is being contested again, so it must not be
+    /// served as canonical-confirmed (snapshot producer, proof default).
+    pub fn unmark_state_checkpoint_canonical(&self, block_height: u64) -> Result<()> {
+        self.delete_cf(cf::STATE_CHECKPOINTS, &canonical_key(block_height))
+    }
+
     /// Heights whose checkpoint matched the final canonical root, ascending.
     pub fn canonical_state_checkpoint_heights(&self) -> Result<Vec<u64>> {
         let rows = self.prefix_iter_cf(
@@ -314,6 +348,41 @@ impl Storage {
             .iter()
             .filter_map(|(k, _)| Some(u64::from_be_bytes(k.get(1..9)?.try_into().ok()?)))
             .collect())
+    }
+
+    /// The newest canonical-confirmed checkpoint at a daily trust boundary
+    /// (`sc_views::TRUST_BOUNDARY_BLOCKS` — the only heights receivers
+    /// verify) whose root has SETTLED by
+    /// the same test receivers apply (`sc_views::get_final_canonical_anchor`:
+    /// the chain tip is at least `h + ANCHOR_SETTLE_BLOCKS`), proven
+    /// locally: another canonical-confirmed checkpoint `h' >= h +
+    /// ANCHOR_SETTLE_BLOCKS` exists, and the chain tip is at least `h'`. Pruning always keeps the newest canonical checkpoint,
+    /// so the witness `h'` stays on disk. `None` if nothing has settled yet.
+    pub fn settled_canonical_state_checkpoint_height(&self) -> Result<Option<u64>> {
+        self.aged_canonical_daily_checkpoint_height(crate::chain::sc_views::ANCHOR_SETTLE_BLOCKS)
+    }
+
+    /// Like [`Self::settled_canonical_state_checkpoint_height`], but the
+    /// witness must be a full SC finality window above: the newest daily
+    /// checkpoint that can no longer be contested — what snapshot bootstrap
+    /// receivers require, since they import irreversibly (round 6, W2).
+    /// With one canonical checkpoint per day this is the previous day's,
+    /// which pruning keeps (two newest canonical daily ones).
+    pub fn final_canonical_state_checkpoint_height(&self) -> Result<Option<u64>> {
+        self.aged_canonical_daily_checkpoint_height(crate::chain::sc_views::SC_FINALITY_WINDOW_BLOCKS)
+    }
+
+    fn aged_canonical_daily_checkpoint_height(&self, min_age: u64) -> Result<Option<u64>> {
+        let canonical = self.canonical_state_checkpoint_heights()?;
+        let Some(&newest) = canonical.last() else {
+            return Ok(None);
+        };
+        let trust = crate::chain::sc_views::TRUST_BOUNDARY_BLOCKS;
+        Ok(canonical
+            .iter()
+            .rev()
+            .find(|h| *h % trust == 0 && h.saturating_add(min_age) <= newest)
+            .copied())
     }
 
     /// Heights that have a stored checkpoint, in ascending order.
@@ -359,6 +428,57 @@ mod tests {
     fn open() -> (Storage, tempfile::TempDir) {
         let dir = tempfile::TempDir::new().unwrap();
         (Storage::open(dir.path()).unwrap(), dir)
+    }
+
+    #[test]
+    fn the_newest_daily_canonical_checkpoint_survives_pruning() {
+        let (s, _d) = seeded();
+        let cp = s.compute_state_checkpoint().unwrap();
+        let root = hex::encode(cp.state_root);
+        let daily = crate::chain::sc_views::TRUST_BOUNDARY_BLOCKS;
+        s.store_state_checkpoint(daily, &cp).unwrap();
+        s.mark_state_checkpoint_canonical(daily, &root).unwrap();
+        // A full set of newer hourly checkpoints, all canonical.
+        for i in 1..=(MAX_STATE_CHECKPOINTS as u64 + 3) {
+            s.store_state_checkpoint(daily + i * 900, &cp).unwrap();
+            s.mark_state_checkpoint_canonical(daily + i * 900, &root).unwrap();
+        }
+        assert!(s.state_checkpoint_heights().unwrap().contains(&daily));
+        // It is also the settled pick (a canonical witness ≥ 2 700 above).
+        assert_eq!(s.settled_canonical_state_checkpoint_height().unwrap(), Some(daily));
+
+        // The next day's boundary becomes canonical but is not settled yet:
+        // the previous day's must survive the following hourly stores.
+        let next = daily * 2;
+        s.store_state_checkpoint(next, &cp).unwrap();
+        s.mark_state_checkpoint_canonical(next, &root).unwrap();
+        for i in 1..=2u64 {
+            s.store_state_checkpoint(next + i * 900, &cp).unwrap();
+            s.mark_state_checkpoint_canonical(next + i * 900, &root).unwrap();
+        }
+        assert!(s.state_checkpoint_heights().unwrap().contains(&daily));
+        assert_eq!(s.settled_canonical_state_checkpoint_height().unwrap(), Some(daily));
+        // A contested daily checkpoint (never marked) survives a full day
+        // of hourly stores, so a later honest win can be re-marked.
+        let contested = daily * 3;
+        s.store_state_checkpoint(contested, &cp).unwrap();
+        for i in 1..=24u64 {
+            s.store_state_checkpoint(contested + i * 900, &cp).unwrap();
+        }
+        assert!(s.state_checkpoint_heights().unwrap().contains(&contested));
+        s.mark_state_checkpoint_canonical(contested, &root).unwrap();
+        assert!(s.canonical_state_checkpoint_heights().unwrap().contains(&contested));
+        // `next` is not settled yet: its only canonical witness above it is
+        // the contested day's checkpoint, which is also ≥ 2 700 above —
+        // so before that one was marked, the previous day was the pick.
+        // (The witness below just adds an hourly one.)
+        s.store_state_checkpoint(next + 2_700, &cp).unwrap();
+        s.mark_state_checkpoint_canonical(next + 2_700, &root).unwrap();
+        assert_eq!(s.settled_canonical_state_checkpoint_height().unwrap(), Some(next));
+        // The FINAL pick (bootstrap) needs a canonical witness a full window
+        // above: the contested day's checkpoint (3D) is exactly one day
+        // above `next`.
+        assert_eq!(s.final_canonical_state_checkpoint_height().unwrap(), Some(next));
     }
 
     fn seeded() -> (Storage, tempfile::TempDir) {

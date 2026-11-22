@@ -1355,6 +1355,19 @@ pub struct ChannelVerifyConfig {
     pub private_join_proof_activation_ms: u64,
 }
 
+/// The official Ogmara mainnet KApp contract.
+pub const MAINNET_CONTRACT_ADDRESS: &str =
+    "klv1qqqqqqqqqqqqqpgq8c9yag9vuc2pe64fwvqsq9e8ul8w5zuglf5qfgh7z3";
+
+/// Default fresh-node scan start for [`MAINNET_CONTRACT_ADDRESS`]: a few
+/// blocks before its first user event (`register`, block 29,751,487). The
+/// only earlier transactions are the owner's deploy (29,686,185) and
+/// `changeContractName` (29,686,209), which emit nothing the node indexes.
+/// The scanner resumes at `start_block + 1`, so this MUST stay strictly
+/// below 29,751,487 — raising it to or past that block silently drops the
+/// registration from every fresh node.
+pub const MAINNET_DEFAULT_START_BLOCK: u64 = 29_751_480;
+
 /// Default for `[channel_verify] private_join_proof_activation_ms`:
 /// 2026-11-01T00:00:00Z in unix ms (testnet transition date). Mainnet
 /// config sets `0`.
@@ -2225,6 +2238,12 @@ pub struct AnchoringConfig {
     /// memory for shutdown signing. See spec 13 §6.3 wallet-safety
     /// note + the v0.45.0 security audit.
     ///
+    /// Contest tenure (SC 0.12.0, spec 12 §2.9a/§2.11): time spent paused
+    /// does not count toward this node's 7-day contest tenure — a pause
+    /// pushes the clock back by its own length. Resume promptly after
+    /// maintenance; until a node has 7 days of unpaused tenure its anchors
+    /// do not count toward a trusted root.
+    ///
     /// **Restart required for changes:** this flag is read once at
     /// node startup and cloned into `AppState`. Toggling it in the
     /// config file (and sending SIGHUP, or relying on any reload
@@ -3040,6 +3059,25 @@ impl Config {
     /// Return the resolved network ID (always present after apply_migrations).
     pub fn network_id(&self) -> &str {
         self.network.network_id.as_deref().unwrap_or("mainnet")
+    }
+
+    /// Fresh-node scan start for the official mainnet contract (l2-node
+    /// 0.154.0): when `klever.start_block` is left at `0` and
+    /// `klever.contract_address` is [`MAINNET_CONTRACT_ADDRESS`], start at
+    /// [`MAINNET_DEFAULT_START_BLOCK`] instead of genesis. Mainnet holds ~34M
+    /// blocks with no Ogmara activity before the contract's first user event,
+    /// so a genesis scan cost a first mainnet node ~1.5 days for nothing.
+    /// Keyed on the CONTRACT, not `network_id`: the block is a fact about
+    /// that contract's history. Any start at or before its first user event
+    /// yields the same anchored state (genesis, the deploy block and this
+    /// default all converge); a start PAST an event would not. An explicit
+    /// non-zero `start_block` is respected unchanged.
+    pub(crate) fn apply_mainnet_start_block_default(&mut self) {
+        if self.klever.start_block == 0
+            && self.klever.contract_address.trim() == MAINNET_CONTRACT_ADDRESS
+        {
+            self.klever.start_block = MAINNET_DEFAULT_START_BLOCK;
+        }
     }
 
     /// Private-channel join gate (l2-node 0.140.0, security audit B1): on
@@ -4128,6 +4166,7 @@ impl Config {
         }
 
         self.enforce_mainnet_private_join_activation();
+        self.apply_mainnet_start_block_default();
 
         Ok(())
     }
@@ -4250,7 +4289,9 @@ contract_address = ""
 scan_interval_ms = 3000
 # Skip blocks before SC deployment (saves hours on first sync).
 # Only used when chain cursor is 0 (fresh node). Ignored once scanning has started.
-# Mainnet: 29686185, Testnet: 9100000
+# 0 = automatic: with the official mainnet contract a fresh node starts at
+# 29751480 (just before its first user event); any other contract scans
+# from genesis. Testnet: 9100000
 start_block = 0
 
 [ipfs]
@@ -4660,6 +4701,8 @@ interval_seconds = 3600
 # broadcasts pauseNode before exit. Requires wallet_key set. Opt-in
 # because it broadens the wallet-key threat surface (key held in
 # process memory for shutdown signing, not just during the anchor loop).
+# SC 0.12.0: paused time does not count toward contest tenure (the 7 days
+# before a node's anchors count toward trusted roots) - resume promptly.
 
 [anchoring.metadata]
 # On-chain peer-discovery publication (spec 12 §2.10, spec 13 §6.1).
@@ -5879,6 +5922,31 @@ mod tests {
                 needle
             );
         }
+    }
+
+    #[test]
+    fn mainnet_contract_defaults_start_block() {
+        let mut c: Config = toml::from_str(&Config::default_toml()).unwrap();
+        c.klever.contract_address = MAINNET_CONTRACT_ADDRESS.into();
+        c.apply_mainnet_start_block_default();
+        assert_eq!(c.klever.start_block, MAINNET_DEFAULT_START_BLOCK);
+        // An explicit value wins.
+        let mut e: Config = toml::from_str(&Config::default_toml()).unwrap();
+        e.klever.contract_address = MAINNET_CONTRACT_ADDRESS.into();
+        e.klever.start_block = 123;
+        e.apply_mainnet_start_block_default();
+        assert_eq!(e.klever.start_block, 123);
+        // Wired into config validation, not only callable.
+        let mut v: Config = toml::from_str(&Config::default_toml()).unwrap();
+        v.klever.contract_address = MAINNET_CONTRACT_ADDRESS.into();
+        v.validate().unwrap();
+        assert_eq!(v.klever.start_block, MAINNET_DEFAULT_START_BLOCK);
+        // Any other contract (testnet, private deployments) keeps genesis.
+        let mut t: Config = toml::from_str(&Config::default_toml()).unwrap();
+        t.klever.contract_address =
+            "klv1qqqqqqqqqqqqqpgq0ja2j7xwz843ryfsk9vlz6xzsaak590h6pgq7nwr02".into();
+        t.apply_mainnet_start_block_default();
+        assert_eq!(t.klever.start_block, 0);
     }
 
     #[test]

@@ -66,6 +66,29 @@ const CATCHUP_BATCH_SIZE: u64 = 200;
 const TIP_BATCH_SIZE: u64 = 50;
 /// If we're more than this many blocks behind, we're in catch-up mode.
 const CATCHUP_THRESHOLD: u64 = 5_000;
+
+use crate::chain::sc_views::SC_FINALITY_WINDOW_BLOCKS;
+
+/// Margin kept below [`SC_FINALITY_WINDOW_BLOCKS`] for the time between
+/// sealing and the SC executing the anchor TX (poll interval, retry
+/// backoff up to 300 s, TX inclusion). 900 blocks = 1 h.
+const SC_FINALITY_SAFETY_BLOCKS: u64 = 900;
+
+/// Oldest boundary (blocks behind the tip) the scanner still seals: two
+/// anchoring intervals, capped inside the SC's finality window — except a
+/// DAILY trust boundary, which is sealed for as long as the SC still
+/// accepts it. Verifiers trust only daily roots with three tenured votes,
+/// so an honest node that was down for a few hours must still cast its
+/// daily vote (the anchorer submits a pending daily boundary first);
+/// otherwise one restart on a small fleet leaves the day without a trusted
+/// root, or lets first-arriving colluders keep theirs (round 5, W2).
+fn seal_max_age(anchor_interval_blocks: u64, height: u64) -> u64 {
+    let cap = SC_FINALITY_WINDOW_BLOCKS - SC_FINALITY_SAFETY_BLOCKS;
+    if height % crate::chain::sc_views::TRUST_BOUNDARY_BLOCKS == 0 {
+        return cap;
+    }
+    (2 * anchor_interval_blocks).min(cap)
+}
 /// Blocks behind the reported tip the scanner stops at. `block/list` can
 /// report a block whose transactions `transaction/list` has not indexed yet;
 /// scanning right up to the tip would advance the cursor past an event that
@@ -513,9 +536,13 @@ impl ChainScanner {
     /// Whether the boundary `height` gets a sealed checkpoint: the mirror
     /// must have been filled once (migration), and the boundary must be
     /// recent enough to anchor (a catching-up node skips older ones — the
-    /// SC would refuse them below its per-anchorer floor anyway).
+    /// SC would refuse them below its per-anchorer floor anyway). "Recent"
+    /// is two intervals, but never older than the SC's finality window
+    /// minus [`SC_FINALITY_SAFETY_BLOCKS`]: with a long `interval_hours`
+    /// (up to 24 h) two intervals reach 48 h, and SC 0.12.0 refuses any
+    /// height more than 24 h behind the tip (spec 12 §2.8a).
     fn should_seal(&self, height: u64, tip: u64) -> bool {
-        if height < tip.saturating_sub(2 * self.anchor_interval_blocks) {
+        if height < tip.saturating_sub(seal_max_age(self.anchor_interval_blocks, height)) {
             return false;
         }
         match self.storage.anchored_state_migrated() {
@@ -3044,6 +3071,28 @@ fn merge_user_fields(
         }
     }
     record
+}
+
+#[cfg(test)]
+mod seal_age_tests {
+    use super::*;
+
+    #[test]
+    fn seal_age_is_two_intervals_capped_inside_the_sc_window() {
+        let cap = SC_FINALITY_WINDOW_BLOCKS - SC_FINALITY_SAFETY_BLOCKS;
+        let hourly = 21_600 * 5 + 900;
+        let daily = 21_600 * 5;
+        // Default 1 h interval (900 blocks): two intervals, well inside.
+        assert_eq!(seal_max_age(900, hourly), 1_800);
+        // 12 h interval: two intervals would equal the SC window exactly.
+        assert_eq!(seal_max_age(10_800, hourly), cap);
+        // 24 h interval: two intervals (48 h) would be refused by the SC.
+        assert_eq!(seal_max_age(21_600, daily), cap);
+        assert!(seal_max_age(21_600, daily) < SC_FINALITY_WINDOW_BLOCKS);
+        // A daily boundary is sealed as long as the SC accepts it, at any
+        // interval — a node restarting hours late still casts its vote.
+        assert_eq!(seal_max_age(900, daily), cap);
+    }
 }
 
 #[cfg(test)]

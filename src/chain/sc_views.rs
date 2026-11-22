@@ -474,44 +474,225 @@ pub async fn get_canonical_anchor(
     Ok(Some(state_root))
 }
 
+/// The SC's anchoring finality window (`ANCHOR_FINALITY_WINDOW_BLOCKS`,
+/// smart-contract 0.12.0, spec 12 §2.8a): it refuses a `block_height` at or
+/// below `tip - 21_600` unless that height's contest is open. Mirrored so
+/// the scanner never seals a boundary the SC will refuse, and so the
+/// divergence watcher knows when a height can no longer be contested.
+pub const SC_FINALITY_WINDOW_BLOCKS: u64 = 21_600;
+
+/// Verifiers trust anchored roots only at multiples of this (spec 03, spec
+/// 12 §2.9a; l2-node 0.154.0): 21 600 blocks = 24 h, a boundary EVERY
+/// anchoring interval (`interval_hours` ∈ divisors of 24) submits. At any
+/// other boundary the honest fleet may not anchor at all — the testnet
+/// fleet runs a 4 h grid — so a forged root there would go uncontested
+/// (security audit 2026-11-22, round 4, C1).
+pub const TRUST_BOUNDARY_BLOCKS: u64 = 21_600;
+
+/// Share of ALL tenured votes at a height that a root must hold, as a
+/// fraction `TRUSTED_TENURED_SHARE_NUM / TRUSTED_TENURED_SHARE_DEN` (2/3).
+/// Three tenured colluders who front-run a height while one honest node is
+/// offline cannot open a contest against the two honest tenured votes, but
+/// those votes still count as dissent: 3 of 5 is below 2/3, so the root is
+/// not trusted — a liveness loss instead of a forgery (round 6, W1).
+/// Denying trust this way needs more than half as many tenured attackers
+/// as honest tenured voters.
+pub const TRUSTED_TENURED_SHARE_NUM: u64 = 2;
+/// See [`TRUSTED_TENURED_SHARE_NUM`].
+pub const TRUSTED_TENURED_SHARE_DEN: u64 = 3;
+
+/// The verifiers' tenure rule in one place: at least
+/// [`TRUSTED_TENURED_VOTES`] tenured votes for the root, holding at least
+/// `TRUSTED_TENURED_SHARE_NUM / _DEN` of all `total` tenured votes at the
+/// height. Shared by [`get_final_canonical_anchor`] and the divergence
+/// watcher's trust check.
+pub fn tenured_quorum_holds(tenured: u32, total: u32) -> bool {
+    tenured >= TRUSTED_TENURED_VOTES
+        && u64::from(tenured) * TRUSTED_TENURED_SHARE_DEN >= u64::from(total) * TRUSTED_TENURED_SHARE_NUM
+}
+
+/// Tenured agreeing votes a root needs before verifiers trust it — the same
+/// ANCHOR_QUORUM_MIN the SC uses for base quorum, counted over
+/// `getEligibleAgreementCount` (anchorers with 7 days of tenure). Roots
+/// canonicalized only by fresh nodes, or written before SC 0.12.0 (no
+/// tenure classification at all), never qualify (round 4, C1/C2).
+pub const TRUSTED_TENURED_VOTES: u32 = 3;
+
+/// Blocks a NON-escalated canonical root must have aged before
+/// [`get_final_canonical_anchor`] trusts it (spec 03, spec 12 §2.9a):
+/// 2 700 blocks ≈ 3 h at 4 s blocks. Front-running a live boundary is still
+/// possible — colluders can submit at `nonce == H` while honest nodes wait
+/// for confirmations — and until honest nodes reach base quorum on the real
+/// root (escalating the height) the front-run root IS the canonical answer.
+/// Honest nodes anchor a boundary within about an hour, so a root that has
+/// stayed uncontested for 3 h has been checked by them.
+pub const ANCHOR_SETTLE_BLOCKS: u64 = 2_700;
+
 /// The FINAL canonical anchored root at `block_height`, or `None` when
-/// there is none yet: a non-escalated height's `getCanonicalAnchor` answer
-/// (permanent once reached), or an escalated height's materialized
-/// resolution — never the §2.9 tiebreak's provisional preview. Escalation is
-/// re-checked after reading the root, so one that starts between the two
-/// reads cannot slip a provisional root through. Same rule as sdk-js
-/// `getFinalCanonicalAnchor`. Errors propagate (fail closed).
+/// there is none yet:
+/// - a non-escalated height's `getCanonicalAnchor` answer, once it has
+///   SETTLED: at least `ANCHOR_SETTLE_BLOCKS` behind the Klever node's own
+///   chain tip (`/node/overview` nonce — not the SC's submission watermark,
+///   which a pre-0.12.0 contract let anyone push past the tip);
+/// - only for a daily trust boundary (`TRUST_BOUNDARY_BLOCKS`) at or below
+///   the tip — any other height is refused outright (`None`);
+/// - in every case only if at least `TRUSTED_TENURED_VOTES` tenured
+///   anchorers agreed on that root (`getEligibleAgreementCount`) AND those
+///   are at least two thirds of all tenured votes at the height
+///   (`getTenuredVotesAt`); an older contract without the views errors →
+///   fail closed;
+/// - a non-escalated root only once it is `min_age` blocks behind the tip
+///   (callers pass `ANCHOR_SETTLE_BLOCKS` to trust a settled root, or
+///   `SC_FINALITY_WINDOW_BLOCKS` to require one that can no longer be
+///   contested — snapshot bootstrap, which imports irreversibly);
+/// - an escalated height's final resolution (`getEscalatedCanonical`) —
+///   never the tiebreak's provisional preview, and `None` for a disputed
+///   height (tied vote counts, SC 0.12.0), which has no root.
+///
+/// "Final" here means settled, not immutable: a non-escalated height can
+/// still be contested until it is `SC_FINALITY_WINDOW_BLOCKS` old. Escalation
+/// is re-checked after reading the root, so one that starts between the two
+/// reads cannot slip a provisional root through. sdk-js 0.72.0
+/// `getFinalCanonicalAnchor` applies the same rules. Errors propagate (fail
+/// closed).
 pub async fn get_final_canonical_anchor(
     http: &reqwest::Client,
     klever_node_url: &str,
     contract_address: &str,
     block_height: u64,
+    min_age: u64,
 ) -> Result<Option<String>> {
-    if is_divergence_escalated(http, klever_node_url, contract_address, block_height).await? {
-        return get_escalated_canonical(http, klever_node_url, contract_address, block_height).await;
+    if block_height == 0 || block_height % TRUST_BOUNDARY_BLOCKS != 0 {
+        return Ok(None);
     }
-    let Some(root) = get_canonical_anchor(http, klever_node_url, contract_address, block_height).await? else {
+    let tip = get_node_nonce(http, klever_node_url).await?;
+    if block_height > tip {
+        return Ok(None);
+    }
+    let root = if is_divergence_escalated(http, klever_node_url, contract_address, block_height).await? {
+        get_escalated_canonical(http, klever_node_url, contract_address, block_height).await?
+    } else {
+        let Some(root) = get_canonical_anchor(http, klever_node_url, contract_address, block_height).await? else {
+            return Ok(None);
+        };
+        if tip < block_height.saturating_add(min_age) {
+            return Ok(None);
+        }
+        if is_divergence_escalated(http, klever_node_url, contract_address, block_height).await? {
+            get_escalated_canonical(http, klever_node_url, contract_address, block_height).await?
+        } else {
+            Some(root)
+        }
+    };
+    let Some(root) = root else {
         return Ok(None);
     };
-    if is_divergence_escalated(http, klever_node_url, contract_address, block_height).await? {
-        return get_escalated_canonical(http, klever_node_url, contract_address, block_height).await;
+    let tenured =
+        get_eligible_agreement_count(http, klever_node_url, contract_address, block_height, &root).await?;
+    if tenured < TRUSTED_TENURED_VOTES {
+        return Ok(None);
+    }
+    let total = get_tenured_votes_at(http, klever_node_url, contract_address, block_height).await?;
+    if !tenured_quorum_holds(tenured, total) {
+        return Ok(None);
     }
     Ok(Some(root))
 }
 
-/// Returns the MATERIALIZED escalated-mode resolution for a height, or
-/// `None` if it has not (yet) been written on-chain.
+/// Every tenured vote at `block_height`, whatever its root
+/// (`getTenuredVotesAt`, SC 0.12.0). Errors on a contract without the view.
+pub async fn get_tenured_votes_at(
+    http: &reqwest::Client,
+    klever_node_url: &str,
+    contract_address: &str,
+    block_height: u64,
+) -> Result<u32> {
+    let resp = vm_hex_call(
+        http,
+        klever_node_url,
+        contract_address,
+        "getTenuredVotesAt",
+        &[encode_u64_minimal_hex(block_height)],
+    )
+    .await?;
+    if resp.is_require_failure() {
+        anyhow::bail!("getTenuredVotesAt refused: {}", resp.error);
+    }
+    // Parse strictly: `decode_u64_be` maps malformed or oversized data to 0,
+    // which here would mean "no dissent" and let the share check pass.
+    // Treat anything that is not a ≤ 8-byte hex number as maximal dissent.
+    let data = resp.data.trim();
+    let valid = data.len() <= 16 && data.len() % 2 == 0 && data.bytes().all(|b| b.is_ascii_hexdigit());
+    if !valid {
+        return Ok(u32::MAX);
+    }
+    Ok(u32::try_from(decode_u64_be(data)).unwrap_or(u32::MAX))
+}
+
+/// Tenured agreeing votes for (height, root) — `getEligibleAgreementCount`
+/// (SC 0.12.0). `root` is the hex string the SC stores (as returned by
+/// `getCanonicalAnchor`). Errors on a contract without the view.
+pub async fn get_eligible_agreement_count(
+    http: &reqwest::Client,
+    klever_node_url: &str,
+    contract_address: &str,
+    block_height: u64,
+    root: &str,
+) -> Result<u32> {
+    let resp = vm_hex_call(
+        http,
+        klever_node_url,
+        contract_address,
+        "getEligibleAgreementCount",
+        // Lowercase, as honest nodes submit it and as sdk-js queries it.
+        &[encode_u64_minimal_hex(block_height), hex::encode(root.to_ascii_lowercase().as_bytes())],
+    )
+    .await?;
+    if resp.is_require_failure() {
+        anyhow::bail!("getEligibleAgreementCount refused: {}", resp.error);
+    }
+    // Fail closed on an impossible oversized value.
+    Ok(u32::try_from(decode_u64_be(&resp.data)).unwrap_or(0))
+}
+
+/// Whether an escalated height's contest closed with tied top vote counts
+/// (`isAnchorDisputed`, SC 0.12.0): it has no canonical root. Errors on a
+/// contract without the view — callers treat that as "unknown".
+pub async fn is_anchor_disputed(
+    http: &reqwest::Client,
+    klever_node_url: &str,
+    contract_address: &str,
+    block_height: u64,
+) -> Result<bool> {
+    let resp = vm_hex_call(
+        http,
+        klever_node_url,
+        contract_address,
+        "isAnchorDisputed",
+        &[encode_u64_minimal_hex(block_height)],
+    )
+    .await?;
+    if resp.is_require_failure() {
+        anyhow::bail!("isAnchorDisputed refused: {}", resp.error);
+    }
+    Ok(matches!(resp.data.as_str(), "01"))
+}
+
+/// Returns the FINAL escalated-mode resolution for a height, or `None`
+/// while its contest is still open.
 ///
 /// Distinct from [`get_canonical_anchor`]: for an escalated height,
 /// `get_canonical_anchor` returns the §2.9 tiebreak's PROVISIONAL preview
 /// (computed read-only) the instant escalation triggers — well before the
 /// `TIEBREAK_GRACE_PERIOD_SECS` window closes, and that preview can still
-/// be overridden by genuine escalated-quorum agreement on a DIFFERENT root
-/// during the window. This function raw-reads `escalated_canonical` with
-/// no fallback computation, so `None` here means "still provisional,"
-/// never "not escalated" — check `is_divergence_escalated` first. Once
-/// `Some`, the value is final (write-once on-chain) and always matches
-/// what `get_canonical_anchor` returns for that height from then on.
+/// change while the contest is open. The view returns the materialized
+/// `escalated_canonical`, or — since SC 0.12.0 — the tiebreak winner once
+/// the contest's 24 h grace has elapsed and the SC refuses further
+/// submissions for the height (spec 12 §2.9a); while the contest is open it
+/// returns nothing. So `None` here means "still provisional," never "not
+/// escalated" — check `is_divergence_escalated` first. Once `Some`, the
+/// value is final and always matches what `get_canonical_anchor` returns
+/// for that height from then on.
 ///
 /// Added in SC 0.7.0 specifically so the divergence-watcher (below) can
 /// avoid treating a provisional preview as a settled resolution.
@@ -593,9 +774,10 @@ pub async fn is_divergence_escalated(
     Ok(matches!(resp.data.as_str(), "01"))
 }
 
-/// Returns the snapshotted escalated quorum threshold for this height
-/// (`max(ANCHOR_QUORUM_MIN + 1, node_count/2 + 1)`). Returns 0 if the
-/// height never escalated. Useful for diagnostic display.
+/// Returns the snapshotted escalated threshold for this height
+/// (`max(ANCHOR_QUORUM_MIN + 1, active_node_count/2 + 1)`). Returns 0 if
+/// the height never escalated. Diagnostic display only: since SC 0.12.0
+/// the threshold no longer resolves a contest (spec 12 §2.9a).
 pub async fn get_escalated_threshold(
     http: &reqwest::Client,
     klever_node_url: &str,
@@ -2415,5 +2597,166 @@ mod repair_view_tests {
             ScDelegation { permissions: 7, expires_at: 0, created_at: 1_790_000_000, revoked_at: 1_790_000_500 }
         );
         assert!(decode_delegation(&raw[..24]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod final_anchor_tests {
+    //! `get_final_canonical_anchor` verification rules (l2-node 0.154.0,
+    //! security audit 2026-11-22): anchor boundaries only, never above the
+    //! Klever node's tip, and a non-escalated root only once settled.
+    use super::*;
+    use axum::{
+        routing::{get, post},
+        Json, Router,
+    };
+    use tokio::net::TcpListener;
+
+    const ROOT: &str = "abababababababababababababababababababababababababababababababab";
+    const FINAL: &str = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
+    const C: &str = "klv1qqqqqqqqqqqqqpgq0000000000000000000000000000000000000000";
+
+    /// Fake Klever node: chain tip `tip`; every height has canonical ROOT;
+    /// `escalated` heights answer FINAL from getEscalatedCanonical; every
+    /// root has `tenured` tenured votes, and the height `total` overall.
+    async fn serve(tip: u64, escalated: bool, tenured: u64, total: u64) -> String {
+        let vm = move |Json(body): Json<serde_json::Value>| async move {
+            let f = body.get("funcName").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let data = match f.as_str() {
+                "getCanonicalAnchor" => hex::encode(ROOT.as_bytes()),
+                "getEscalatedCanonical" => hex::encode(FINAL.as_bytes()),
+                "isDivergenceEscalated" => if escalated { "01".to_string() } else { String::new() },
+                "getEligibleAgreementCount" => format!("{tenured:02x}"),
+                "getTenuredVotesAt" => format!("{total:02x}"),
+                other => panic!("unexpected view {other}"),
+            };
+            Json(serde_json::json!({"data": {"data": data}, "error": ""}))
+        };
+        let overview = move || async move {
+            Json(serde_json::json!({"data": {"overview": {"nonce": tip}}}))
+        };
+        let app: Router = Router::new()
+            .route("/vm/hex", post(vm))
+            .route("/node/overview", get(overview));
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(l, app).await;
+        });
+        url
+    }
+
+    async fn final_at_full(tip: u64, escalated: bool, tenured: u64, total: u64, h: u64, min_age: u64) -> Option<String> {
+        let url = serve(tip, escalated, tenured, total).await;
+        get_final_canonical_anchor(&reqwest::Client::new(), &url, C, h, min_age).await.unwrap()
+    }
+
+    async fn final_at_with(tip: u64, escalated: bool, tenured: u64, h: u64) -> Option<String> {
+        final_at_full(tip, escalated, tenured, tenured, h, ANCHOR_SETTLE_BLOCKS).await
+    }
+
+    async fn final_at(tip: u64, escalated: bool, h: u64) -> Option<String> {
+        final_at_with(tip, escalated, 3, h).await
+    }
+
+    #[tokio::test]
+    async fn a_root_without_two_thirds_of_the_tenured_votes_is_not_trusted() {
+        // Audit round 6 W1: 3 tenured colluders vs 2 honest tenured votes.
+        assert_eq!(final_at_full(2 * D, false, 3, 5, D, ANCHOR_SETTLE_BLOCKS).await, None);
+        // 4 of 6 is exactly two thirds.
+        assert_eq!(final_at_full(2 * D, false, 4, 6, D, ANCHOR_SETTLE_BLOCKS).await.as_deref(), Some(ROOT));
+        assert_eq!(final_at_full(2 * D, true, 3, 5, D, ANCHOR_SETTLE_BLOCKS).await, None);
+    }
+
+    #[test]
+    fn tenured_quorum_rule() {
+        assert!(!tenured_quorum_holds(2, 2)); // fewer than 3
+        assert!(tenured_quorum_holds(3, 3));
+        assert!(!tenured_quorum_holds(3, 5)); // 60 % < 2/3
+        assert!(tenured_quorum_holds(4, 6)); // exactly 2/3
+        assert!(!tenured_quorum_holds(3, u32::MAX)); // malformed total
+    }
+
+    #[tokio::test]
+    async fn a_malformed_tenured_total_counts_as_dissent() {
+        // Round 7 N1: an oversized total must not decode to 0 ("no dissent").
+        let app_url = {
+            use axum::{routing::{get, post}, Json, Router};
+            let vm = |Json(body): Json<serde_json::Value>| async move {
+                let f = body.get("funcName").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let data = match f.as_str() {
+                    "getCanonicalAnchor" => hex::encode(ROOT.as_bytes()),
+                    "isDivergenceEscalated" => String::new(),
+                    "getEligibleAgreementCount" => "03".to_string(),
+                    "getTenuredVotesAt" => "01".repeat(9),
+                    other => panic!("unexpected view {other}"),
+                };
+                Json(serde_json::json!({"data": {"data": data}, "error": ""}))
+            };
+            let overview = || async { Json(serde_json::json!({"data": {"overview": {"nonce": 2 * D}}})) };
+            let app: Router = Router::new().route("/vm/hex", post(vm)).route("/node/overview", get(overview));
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let u = format!("http://{}", l.local_addr().unwrap());
+            tokio::spawn(async move { let _ = axum::serve(l, app).await; });
+            u
+        };
+        let got = get_final_canonical_anchor(&reqwest::Client::new(), &app_url, C, D, ANCHOR_SETTLE_BLOCKS).await.unwrap();
+        assert_eq!(got, None);
+    }
+
+    #[tokio::test]
+    async fn bootstrap_age_requires_the_full_finality_window() {
+        // Snapshot bootstrap passes SC_FINALITY_WINDOW_BLOCKS (round 6 W2).
+        let w = SC_FINALITY_WINDOW_BLOCKS;
+        assert_eq!(final_at_full(D + w - 1, false, 3, 3, D, w).await, None);
+        assert_eq!(final_at_full(D + w, false, 3, 3, D, w).await.as_deref(), Some(ROOT));
+    }
+
+    /// A daily trust boundary.
+    const D: u64 = TRUST_BOUNDARY_BLOCKS * 700;
+
+    #[tokio::test]
+    async fn a_non_boundary_height_is_never_final() {
+        // Audit round 3 C1: no honest node anchors 900k + 1, so a root there
+        // can never have been contested.
+        assert_eq!(final_at(2 * D, false, D + 1).await, None);
+    }
+
+    #[tokio::test]
+    async fn an_hourly_boundary_off_the_daily_grid_is_not_trusted() {
+        // Audit round 4 C1: a fleet on a 4 h grid never anchors D + 900.
+        assert_eq!(final_at(2 * D, false, D + 900).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_root_without_tenured_quorum_is_not_trusted() {
+        // Audit round 4 C1/C2: fresh Sybils or pre-0.12.0 votes.
+        assert_eq!(final_at_with(2 * D, false, 2, D).await, None);
+        assert_eq!(final_at_with(2 * D, true, 2, D).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_settled_boundary_root_is_final() {
+        let h = D;
+        assert_eq!(final_at(h + ANCHOR_SETTLE_BLOCKS, false, h).await.as_deref(), Some(ROOT));
+    }
+
+    #[tokio::test]
+    async fn a_young_root_is_not_final_yet() {
+        let h = D;
+        assert_eq!(final_at(h + ANCHOR_SETTLE_BLOCKS - 1, false, h).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_height_above_the_tip_is_refused() {
+        assert_eq!(final_at(D, false, D + TRUST_BOUNDARY_BLOCKS).await, None);
+    }
+
+    #[tokio::test]
+    async fn an_escalated_height_answers_its_final_resolution() {
+        // Even a young escalated height: the contest result, never the
+        // provisional canonical answer.
+        let h = D;
+        assert_eq!(final_at(h + 10, true, h).await.as_deref(), Some(FINAL));
     }
 }

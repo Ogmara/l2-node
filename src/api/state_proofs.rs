@@ -13,7 +13,11 @@
 //! - Every node seals checkpoints at its anchor boundaries; the newest
 //!   [`MAX_STATE_CHECKPOINTS`] heights are kept, plus the newest one
 //!   confirmed canonical. Without `height` the newest canonical-confirmed
-//!   checkpoint is used (else the newest); the response's
+//!   checkpoint at a daily trust boundary that has SETTLED is used
+//!   (l2-node 0.154.0, spec 03 — a later canonical checkpoint at least
+//!   `ANCHOR_SETTLE_BLOCKS` above it),
+//!   else the newest canonical-confirmed daily one, else the newest
+//!   canonical-confirmed one, else the newest; the response's
 //!   `canonical_confirmed` is a hint only — clients verify against the
 //!   chain.
 //! - The proof carries the value SEALED at that height (the checkpoint
@@ -245,8 +249,21 @@ fn build_proof(storage: &Storage, subtree: Subtree, key: &[u8], height: Option<u
         Ok(c) => c,
         Err(e) => return internal(e),
     };
+    // Default: the newest SETTLED canonical checkpoint (verifiers must not
+    // use a non-escalated root before it has settled — spec 03), else the
+    // newest canonical, else the newest sealed one.
+    let settled = match storage.settled_canonical_state_checkpoint_height() {
+        Ok(h) => h,
+        Err(e) => return internal(e),
+    };
     let default_height = match storage.state_checkpoint_heights() {
-        Ok(heights) => canonical.last().or(heights.last()).copied(),
+        Ok(heights) => {
+            let daily = crate::chain::sc_views::TRUST_BOUNDARY_BLOCKS;
+            settled
+                .or(canonical.iter().rev().find(|h| **h % daily == 0).copied())
+                .or(canonical.last().copied())
+                .or(heights.last().copied())
+        }
         Err(e) => return internal(e),
     };
     let Some(height) = height.or(default_height) else {
@@ -481,6 +498,22 @@ mod tests {
         s.mark_state_checkpoint_canonical(100, &hex::encode(cp.state_root)).unwrap();
         let (_, p) = body(proof(&s, &q)).await;
         assert_eq!((p["block_height"].as_u64(), p["canonical_confirmed"].as_bool()), (Some(100), Some(true)));
+        assert!(verify(&p));
+
+        // A newer canonical one is preferred while nothing has settled …
+        let daily = crate::chain::sc_views::TRUST_BOUNDARY_BLOCKS;
+        s.store_state_checkpoint(daily, &cp).unwrap();
+        s.mark_state_checkpoint_canonical(daily, &hex::encode(cp.state_root)).unwrap();
+        let (_, p) = body(proof(&s, &q)).await;
+        assert_eq!(p["block_height"].as_u64(), Some(daily));
+        // … until a canonical checkpoint ANCHOR_SETTLE_BLOCKS above a DAILY
+        // one proves it settled: then that one is the default, even with a
+        // newer canonical hourly checkpoint present.
+        let witness = daily + crate::chain::sc_views::ANCHOR_SETTLE_BLOCKS + 900;
+        s.store_state_checkpoint(witness, &cp).unwrap();
+        s.mark_state_checkpoint_canonical(witness, &hex::encode(cp.state_root)).unwrap();
+        let (_, p) = body(proof(&s, &q)).await;
+        assert_eq!(p["block_height"].as_u64(), Some(daily));
         assert!(verify(&p));
     }
 

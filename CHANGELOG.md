@@ -5,6 +5,143 @@ All notable changes to the Ogmara L2 node will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.154.0] - 2026-11-22
+
+### Changed
+
+- **A fresh node on the official mainnet contract no longer scans from
+  genesis.** With `klever.start_block = 0` and `klever.contract_address`
+  set to the mainnet KApp, the node now starts at block 29,751,480 — a few
+  blocks before that contract's first user event (`register` at
+  29,751,487; the only earlier transactions are the owner's deploy and
+  rename, which the node does not index). A genesis scan of ~34.6M blocks
+  took a first mainnet node roughly 1.5 days. Keyed on the contract
+  address, not `network_id`, since the block is a fact about that
+  contract's history. An explicit
+  non-zero `start_block` is used unchanged; testnet and other contracts
+  still default to genesis. Applied at config load
+  (`Config::apply_mainnet_start_block_default`, called from `validate()`).
+  `ogmara.example.toml`, the generated default config and spec 03 document
+  the automatic value.
+- **The scanner no longer seals a boundary the smart contract will refuse.**
+  SC 0.12.0 refuses anchors more than 21,600 blocks (24 h) behind the tip
+  (spec 12 §2.8a). Sealing was limited to two anchoring intervals, which
+  with `interval_hours` = 12-24 reaches 24-48 h; it is now capped at
+  `min(2 × interval, 21,600 − 900)` blocks. The default 1 h interval is
+  unchanged (1,800 blocks).
+- A refusal containing "past the finality window" or "contest for this
+  height is closed" (SC 0.12.0, spec 12 §2.8a/§2.9a) is classified as
+  "height done" alongside the existing floor / already-submitted refusals.
+
+### Security
+
+- **`url` 2.5.8 → 2.5.9** (RUSTSEC-2026-0592, stack overflow in
+  `Url::origin()`), with `form_urlencoded` 1.2.2 → 1.2.3. Runtime
+  dependency (reqwest, multiaddr, libp2p, hickory); reachability from
+  untrusted input unverified — fixed regardless. `cargo audit`: 0
+  vulnerabilities (unmaintained/yanked warnings unchanged).
+- **Snapshot bootstrap imports only heights that can no longer be
+  contested.** A snapshot is applied irreversibly and never re-validated,
+  so the receiver now requires a non-escalated root to be a full SC
+  finality window (21,600 blocks) behind the tip, not merely settled, and
+  the producer serves its newest canonical daily checkpoint with a
+  canonical witness a day above it (the previous day's). Bootstrap starts
+  from a ~1–2 day old checkpoint.
+- **A root must hold two thirds of the tenured votes at its height**
+  (`getTenuredVotesAt`, SC 0.12.0): three tenured colluders who front-run
+  a daily boundary while one of three honest nodes is offline face the two
+  honest tenured votes as dissent and stay untrusted.
+- **Snapshot bootstrap verifies only settled, tenured daily anchors.**
+  `sc_views::get_final_canonical_anchor` now refuses a height that is not a
+  daily boundary (multiple of 21,600 blocks — the only heights every
+  anchoring interval submits; the testnet fleet runs a 4 h grid, so at the
+  other hourly boundaries a forged root by three colluders would go
+  uncontested and could feed a fresh node forged chain-mirror rows,
+  including delegations), a root with fewer than 3 tenured votes
+  (`getEligibleAgreementCount`, SC 0.12.0 — roots by fresh nodes or
+  planted before the upgrade have none; an older contract fails closed),
+  or a height above the Klever node's tip, and returns a non-escalated root only once
+  it is at least 2,700 blocks (~3 h, `ANCHOR_SETTLE_BLOCKS`) behind that
+  tip (`/node/overview` nonce, not the SC's submission watermark, which a
+  pre-0.12.0 contract let anyone push past the tip). Until honest nodes
+  contest a front-run root it is the canonical answer, so a young one
+  must not be trusted. Disputed heights (SC 0.12.0) have no root and fall
+  back to chain scan (spec 03, spec 11 §1.1, spec 12 §2.9a).
+- **A root we matched is watched until it is final.** Heights whose root
+  matched the canonical one stay on a watch (one `isDivergenceEscalated`
+  call each per tick, capped at 200) until they are a full SC finality
+  window old. If one is escalated, the node warns, counts it toward the
+  divergence alert, drops its canonical mark (so it is no longer served as
+  canonical-confirmed) and tracks it until the contest's result is final.
+- Heights that never reached quorum and are past the finality window are
+  dropped from the watcher with a warning instead of being polled until
+  evicted. When a contested height resolves to our own root, its canonical
+  mark is restored.
+- The watcher's "past the finality window" clock is the Klever node's own
+  tip (`/node/overview`), not the SC's submission watermark, which a
+  pre-0.12.0 contract let anyone push past the tip.
+- A refusal containing "must be an anchor boundary" (SC 0.12.0) is also
+  classified as "height done".
+- The tenure query lowercases the root, as honest nodes submit it and as
+  sdk-js queries it. A malformed or oversized tenured-vote total counts as
+  maximal dissent instead of decoding to 0.
+- `pause_on_shutdown` docs, the example config and the dashboard Resume
+  button explain SC 0.12.0 contest tenure: paused time does not count.
+- **Silent denial of trust is reported.** While a matched DAILY height is
+  watched (until it is a finality window old), the node checks whether
+  verifiers would trust its root (≥ 3 tenured votes and ≥ 2/3 of the
+  tenured votes at the height). If not — colluders voting junk roots with
+  tenured nodes push the honest share under 2/3 without any contest — it
+  warns `ANCHOR UNTRUSTED` and fires a new one-shot `anchor_untrusted`
+  alert (Warning, spec 10) once per height; a matched height that gets
+  contested fires it too. During a network's first 7 days (no tenure yet)
+  this fires daily, accurately. The trust rule lives in one shared
+  predicate (`sc_views::tenured_quorum_holds`).
+- **A pending daily boundary is anchored first.** After a restart or a
+  failed broadcast, the anchorer used to submit only the newest sealed
+  height; the SC's per-anchorer floor then made the skipped daily
+  boundary unsubmittable — and on a small fleet one missing tenured vote
+  leaves that day without a trusted root. It now submits the lowest
+  pending daily boundary before the newest height.
+- **A missed daily boundary is still sealed and voted.** A daily boundary
+  is sealed for as long as the SC accepts it (~23 h), not only within two
+  intervals of the tip, so a node that restarts hours late still casts its
+  daily vote — one missed vote on a 3-node fleet left the day without a
+  trusted root, or let first-arriving colluders keep theirs.
+- **Contested daily checkpoints survive their contest.** The three newest
+  daily checkpoints are kept regardless of their canonical mark, so a
+  daily height that was front-run or contested can be re-marked and served
+  when the honest root wins (contests close up to ~48 h after the
+  boundary).
+- **The previous day's checkpoint is kept until the new one settles.**
+  Pruning exempts the two newest canonical daily checkpoints (a new daily
+  one settles ~3 h after it is sealed; at a 1 h interval the previous one
+  used to be pruned first, leaving nothing verifiable to serve for those
+  hours), and the producer / proof fallback prefers a canonical daily
+  checkpoint over an hourly one.
+- **The state-proof API defaults to a settled daily checkpoint**: the
+  newest canonical-confirmed checkpoint `h` at a daily boundary for which
+  another canonical-confirmed checkpoint `h' >= h + 2,700` exists (that
+  proves the chain tip has passed `h + 2,700`, at any anchoring interval),
+  else the newest canonical daily one, else the newest canonical one.
+  Snapshot producers prefer the FINAL daily checkpoint (witness a full
+  window above, see above), then the same chain. `MAX_STATE_CHECKPOINTS`
+  4 → 6 as slack; retention is listed in spec 03.
+- **Disputed heights are reported.** The divergence watcher checks
+  `isAnchorDisputed` for a height with no canonical root; a disputed one
+  (contest closed with tied vote counts) raises an `ANCHOR DISPUTED`
+  warning, counts toward the consecutive-divergence alert and is dropped
+  instead of being polled until evicted. The check runs only once the
+  chain tip is a full finality window past the height (a
+  contest cannot have closed earlier), bounding the extra RPCs. Heights
+  already tracked as divergent get the same treatment, and a divergent
+  height that is past the finality window without ever being contested is
+  no longer tracked. On an older contract the view errors and the height
+  keeps waiting, as before.
+- Docs, logs, alert text and the dashboard's network-divergence card no
+  longer describe escalated-quorum resolution (removed in SC 0.12.0); the
+  escalated threshold is labelled informational.
+
 ## [0.153.0] - 2026-11-20
 
 Fresh-node backfill gaps, part 3 (plan
