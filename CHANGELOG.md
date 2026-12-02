@@ -69,6 +69,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - README, BUILDING.md, docker-compose.yml and the entrypoint message updated
   to match (they still described a testnet default); README's
   `scan_interval_ms` default corrected to 3000.
+- BUILDING.md network-switch procedure: `import-key` ran after the node was
+  started again, which cannot work (it opens the database the running node
+  holds locked). The key is now imported before the start, as the service
+  user, from a backup outside the data directory.
 
 ## [0.154.0] - 2026-11-22
 

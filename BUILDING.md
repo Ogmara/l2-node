@@ -84,26 +84,36 @@ between testnet and mainnet (different chain state).
 new wallet address — any KLV funds on the old address will be inaccessible.**
 
 ```bash
-# 1. Back up the key
-ogmara-node export-key -o my-node-key.bak
+# 1. Back up the key to a file OUTSIDE the data directory (export-key is
+#    read-only and works while the node runs). Systemd: run as the service
+#    user — bare sudo leaves root-owned database files.
+sudo -u ogmara ogmara-node -c /etc/ogmara/ogmara.toml export-key -o /tmp/my-node-key.bak
 
-# 2. Clear old data
+# 2. Stop the node and clear old data
 # Systemd:
 sudo systemctl stop ogmara-node
-rm -rf /var/lib/ogmara/node/data/*
-sudo systemctl start ogmara-node
+sudo find /var/lib/ogmara/node/data -mindepth 1 -delete
 # Docker:
 docker stop ogmara-node && docker rm ogmara-node
 docker volume rm ogmara-data
-# Re-run the docker run command
 
-# 3. Restore the key (keeps the same wallet address)
-ogmara-node import-key -i my-node-key.bak
+# 3. Edit [klever] for the new network, then restore the key BEFORE starting
+#    the node (import-key opens the database, which a running node locks).
+# Systemd:
+sudo -u ogmara ogmara-node -c /etc/ogmara/ogmara.toml import-key -i /tmp/my-node-key.bak
+sudo systemctl start ogmara-node
+# Docker: copy the backup into the new volume, run import-key in a one-off
+# container with the same mounts (`docker run --rm ... ogmara/ogmara:l2-node-latest
+# import-key -i /data/my-node-key.bak`), then re-run your docker run command.
 ```
+
+Since 0.155.0 the node refuses to start when the data directory was built
+on another network or contract (`chain_binding`). That is the cue for this
+procedure, never for deleting the directory without the key backup.
 
 ### Other settings
 
-- `klever.scan_interval_ms` — Set to `60000` (60s) to avoid rate limits
+- `klever.scan_interval_ms` — default `3000`; raise it if your Klever endpoint rate-limits you
 - `api.listen_addr` — Use `127.0.0.1` behind a reverse proxy, `0.0.0.0` for direct access
 - `logging.level` — Use `info` for production, `debug` for troubleshooting
 
