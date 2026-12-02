@@ -5,6 +5,71 @@ All notable changes to the Ogmara L2 node will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.155.0] - 2026-12-02
+
+### Changed
+
+- **The generated config is now prefilled for mainnet.** `ogmara-node init`,
+  the Docker first start (`/etc/ogmara/ogmara.toml`) and `ogmara.example.toml`
+  now set `[klever] node_url = "https://node.mainnet.klever.org"`,
+  `api_url = "https://api.mainnet.klever.org"` and the official Ogmara mainnet
+  contract, so a new operator's node comes up on mainnet without editing
+  `[klever]` (network_id auto-detects as `mainnet`, and `start_block = 0`
+  resolves to the mainnet default 29,751,480). The testnet values are included
+  as commented lines. Only the template changed: the `KleverConfig` struct
+  defaults stay empty, so an existing config that omits these keys is not
+  silently moved to mainnet.
+- The template's commented `network_id` line now reads `"mainnet"` and says
+  it must match `[klever]`.
+
+### Security
+
+- **Refuse configs that mix networks.** `validate()` now rejects an explicit
+  `network_id` that disagrees with an official `*.klever.org` `node_url` or
+  `api_url`, and either official contract on the other network. (A
+  self-hosted Klever URL auto-detects as mainnet, so a self-hosted testnet
+  node must set `network_id = "testnet"` explicitly.) Without this, switching the
+  new mainnet template to testnet by uncommenting only `network_id` would
+  have run testnet gossip against the mainnet chain, and re-opened the
+  testnet private-join grandfather window for mainnet channels.
+- **Bind the data directory to one chain.** The first start with a contract
+  configured stores `"{network_id}|{contract}"` in `NODE_STATE`
+  (`chain_binding`); a later start with a different pair refuses to run
+  instead of resuming the scanner cursor on the other chain. A directory from
+  before 0.155.0 (no binding) whose cursor lies below the mainnet start block
+  is refused on the mainnet contract. This closes the path where a Docker
+  testnet node without a mounted config gets a regenerated (now mainnet)
+  config on container recreate and silently mixes the two networks' state.
+  The refusal message points at `export-key` / `import-key` before any
+  data-directory wipe (the node identity lives in the data directory), and
+  the new offline `ogmara-node db rebind` clears the binding when the chain
+  did not actually change (e.g. a corrected `network_id` on a self-hosted
+  setup).
+
+- **Dependencies (runtime, P2P transport):** `snow` 0.10.0 → 0.10.3
+  (RUSTSEC-2026-0626: a failed Noise handshake did not roll back its
+  `CipherState` — unauthenticated DoS and possible key leak on the libp2p
+  noise handshake), and libp2p's `curve25519-dalek` 5.0.0 → 5.1.0
+  (RUSTSEC-2026-0620, AVX-512 scalar-multiplication bug). Lockfile-only,
+  semver-compatible; snow 0.10.3 also moves its RustCrypto AEAD stack up a
+  minor (chacha20poly1305 0.11, aes-gcm 0.11, blake2 0.11, poly1305 0.9),
+  reached only through libp2p-noise. The Noise wire format is unchanged.
+- **Known, not reachable:** RUSTSEC-2026-0620 also lists `curve25519-dalek`
+  4.1.3, used by our direct `ed25519-dalek` 2.2 / `x25519-dalek` 2.0. The
+  affected AVX-512 backend in 4.x compiles only on a nightly toolchain
+  (`cfg(all(curve25519_dalek_backend = "simd", nightly))`); every Ogmara
+  build is stable (Docker `rust:1.94`). The only fix is the 3.x major of
+  both crates (curve25519-dalek 5.1), which touches every signing and
+  key-agreement call site — scheduled as its own change, not folded into a
+  config release. Recorded as an ignore with its removal condition in
+  `.cargo/audit.toml`.
+
+### Changed (docs)
+
+- README, BUILDING.md, docker-compose.yml and the entrypoint message updated
+  to match (they still described a testnet default); README's
+  `scan_interval_ms` default corrected to 3000.
+
 ## [0.154.0] - 2026-11-22
 
 ### Changed

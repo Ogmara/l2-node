@@ -5,7 +5,7 @@
 #   2. docker compose up -d
 #   3. curl http://localhost:41721/api/v1/health
 #
-# Testnet defaults work out of the box with one change:
+# Mainnet defaults work out of the box with one change:
 #   In ogmara.toml, set ipfs.api_url = "http://ipfs:5001"
 #   (Docker networking uses container names, not localhost)
 

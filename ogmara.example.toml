@@ -15,8 +15,10 @@ bootstrap_nodes = []
 max_peers = 50
 enable_mdns = true
 # Network isolation: auto-detected from klever.node_url if not set.
-# Valid values: "testnet", "mainnet".
-# network_id = "testnet"
+# Valid values: "testnet", "mainnet". Must match [klever] below: the node
+# refuses to start when it names a different network than node_url or
+# contract_address. To run on testnet, change [klever], not this line.
+# network_id = "mainnet"
 
 [network.discovery]
 # Drop dial-candidate peers whose on-chain `lastAnchorAt` is older than
@@ -108,9 +110,15 @@ rebroadcast_interval_secs = 3600
 denylist = []
 
 [klever]
-node_url = ""
-api_url = ""
-contract_address = ""
+# Klever mainnet + the official Ogmara KApp contract (prefilled).
+# network_id is auto-detected from node_url (see [network] above).
+node_url = "https://node.mainnet.klever.org"
+api_url = "https://api.mainnet.klever.org"
+contract_address = "klv1qqqqqqqqqqqqqpgq8c9yag9vuc2pe64fwvqsq9e8ul8w5zuglf5qfgh7z3"
+# Testnet instead — replace the three lines above and set start_block = 9100000:
+# node_url = "https://node.testnet.klever.org"
+# api_url = "https://api.testnet.klever.org"
+# contract_address = "klv1qqqqqqqqqqqqqpgq0ja2j7xwz843ryfsk9vlz6xzsaak590h6pgq7nwr02"
 scan_interval_ms = 3000
 # Skip blocks before SC deployment (saves hours on first sync).
 # Only used when chain cursor is 0 (fresh node). Ignored once scanning has started.

@@ -20,10 +20,8 @@ if [ ! -f "$CONFIG_PATH" ]; then
     echo "ogmara-node: no config at $CONFIG_PATH — auto-generating default."
     echo "ogmara-node: mount your own config with"
     echo "             docker run -v \$(pwd)/ogmara.toml:$CONFIG_PATH:ro ..."
-    echo "ogmara-node: to override. Defaults are safe for a single-node"
-    echo "ogmara-node: starter setup; you'll want to fill in [klever]"
-    echo "ogmara-node: node_url / contract_address before doing anything"
-    echo "ogmara-node: useful with the chain."
+    echo "ogmara-node: to override. [klever] is prefilled for mainnet and the"
+    echo "ogmara-node: official Ogmara contract; edit it only to run on testnet."
     # Note: the config dir MUST NOT be shared across container replicas —
     # the init writer (main.rs::Commands::Init) is not atomic, so parallel
     # first-starts could clobber each other. One node per data-dir.

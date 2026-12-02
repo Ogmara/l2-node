@@ -51,8 +51,10 @@ sudo cp ogmara.example.toml /etc/ogmara/ogmara.toml
 ### Network selection
 
 The `[klever]` section determines which network your node connects to.
-The example config defaults to **testnet** — recommended for first-time
-setup. Switch to mainnet when you're ready for production.
+The generated config (`ogmara-node init`, the Docker first start, and
+`ogmara.example.toml`) is prefilled for **mainnet** with the official
+Ogmara contract. To run a testnet node instead, swap in the testnet values
+below and set `start_block = 9100000`.
 
 | Network | node_url | api_url | contract_address |
 |---------|----------|---------|------------------|
@@ -63,15 +65,16 @@ To switch networks, edit the `[klever]` section in `ogmara.toml`:
 
 ```toml
 [klever]
+# Mainnet (default):
+node_url = "https://node.mainnet.klever.org"
+api_url = "https://api.mainnet.klever.org"
+contract_address = "klv1qqqqqqqqqqqqqpgq8c9yag9vuc2pe64fwvqsq9e8ul8w5zuglf5qfgh7z3"
+
 # Testnet:
 # node_url = "https://node.testnet.klever.org"
 # api_url = "https://api.testnet.klever.org"
 # contract_address = "klv1qqqqqqqqqqqqqpgq0ja2j7xwz843ryfsk9vlz6xzsaak590h6pgq7nwr02"
-
-# Mainnet:
-node_url = "https://node.mainnet.klever.org"
-api_url = "https://api.mainnet.klever.org"
-contract_address = "klv1qqqqqqqqqqqqqpgq8c9yag9vuc2pe64fwvqsq9e8ul8w5zuglf5qfgh7z3"
+# ...and change the existing start_block line to: start_block = 9100000
 ```
 
 After changing the network, restart the node and clear old data if switching
@@ -249,7 +252,7 @@ determines whether the node connects to testnet or mainnet. See
 # Create a config file (start from the example)
 mkdir -p ~/ogmara-node
 cp ogmara.example.toml ~/ogmara-node/ogmara.toml
-# Edit ~/ogmara-node/ogmara.toml — choose testnet or mainnet
+# Mainnet is prefilled; edit ~/ogmara-node/ogmara.toml only for testnet
 
 docker run -d \
   --name ogmara-node \

@@ -145,6 +145,18 @@ enum DbCommand {
         #[arg(long)]
         yes: bool,
     },
+    /// Forget which network|contract this data directory is bound to
+    /// (l2-node 0.155.0). The next start binds it to the current config.
+    ///
+    /// Only for the case where the chain did NOT change but the binding
+    /// string did — e.g. a self-hosted setup whose `network_id` was
+    /// auto-detected wrongly and has now been set explicitly. Rebinding a
+    /// directory to a different chain mixes two networks' state in one store.
+    Rebind {
+        /// Skip the confirmation prompt. Use only in automation.
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[tokio::main]
@@ -353,6 +365,41 @@ async fn main() -> Result<()> {
             } else {
                 println!("Column family '{}' does not exist in {} — nothing to do.", name, db_path.display());
             }
+            Ok(())
+        }
+
+        Commands::Db { action: DbCommand::Rebind { yes } } => {
+            let config_path = resolve_config(&cli.config);
+            let cfg = config::Config::load(&config_path)?;
+            let db_path = cfg.node.data_dir.join("db");
+            let storage = storage::rocks::Storage::open(&db_path)
+                .with_context(|| "opening RocksDB (is the node still running?)")?;
+            let key = storage::schema::state_keys::CHAIN_BINDING;
+            let Some(have) = storage.get_cf(storage::schema::cf::NODE_STATE, key)? else {
+                println!("{} has no chain binding — nothing to do.", db_path.display());
+                return Ok(());
+            };
+            if !yes {
+                println!("Data directory {} is bound to: {}", db_path.display(), String::from_utf8_lossy(&have));
+                println!(
+                    "The next start binds it to: {}|{}",
+                    cfg.network_id(),
+                    cfg.klever.contract_address.trim()
+                );
+                println!("Only continue if both name the SAME chain and contract — otherwise two networks' data get mixed.");
+                print!("Continue? [y/N]: ");
+                use std::io::Write;
+                std::io::stdout().flush().ok();
+                let mut line = String::new();
+                std::io::stdin().read_line(&mut line)?;
+                let answer = line.trim().to_ascii_lowercase();
+                if answer != "y" && answer != "yes" {
+                    println!("Aborted.");
+                    return Ok(());
+                }
+            }
+            storage.delete_cf(storage::schema::cf::NODE_STATE, key)?;
+            println!("Chain binding cleared; the next start binds to the current config.");
             Ok(())
         }
 

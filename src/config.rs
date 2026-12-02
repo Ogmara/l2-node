@@ -1359,6 +1359,11 @@ pub struct ChannelVerifyConfig {
 pub const MAINNET_CONTRACT_ADDRESS: &str =
     "klv1qqqqqqqqqqqqqpgq8c9yag9vuc2pe64fwvqsq9e8ul8w5zuglf5qfgh7z3";
 
+/// The official Ogmara testnet KApp contract. Only used to refuse a config
+/// that pairs it with a mainnet `network_id` (see `Config::validate`).
+pub const TESTNET_CONTRACT_ADDRESS: &str =
+    "klv1qqqqqqqqqqqqqpgq0ja2j7xwz843ryfsk9vlz6xzsaak590h6pgq7nwr02";
+
 /// Default fresh-node scan start for [`MAINNET_CONTRACT_ADDRESS`]: a few
 /// blocks before its first user event (`register`, block 29,751,487). The
 /// only earlier transactions are the owner's deploy (29,686,185) and
@@ -3134,8 +3139,62 @@ impl Config {
         }
     }
 
+    /// Refuse a `[klever]` / `network_id` pair that mixes networks
+    /// (l2-node 0.155.0). The generated config is prefilled for mainnet, so
+    /// "switching to testnet" by uncommenting only `network_id = "testnet"`
+    /// would otherwise run testnet gossip against the mainnet chain and
+    /// contract — and re-enable the testnet private-join grandfather window
+    /// (`enforce_mainnet_private_join_activation` keys on `network_id`) for
+    /// mainnet channels. The URL check only covers the official Klever
+    /// hosts: a self-hosted Klever node URL says nothing about its network.
+    fn validate_network_consistency(&self) -> Result<()> {
+        // Validate network_id if explicitly set (first, so a typo gets this
+        // message rather than a confusing mismatch below).
+        if let Some(ref nid) = self.network.network_id {
+            if nid != "mainnet" && nid != "testnet" {
+                anyhow::bail!(
+                    "network.network_id must be \"mainnet\" or \"testnet\", got \"{}\"",
+                    nid
+                );
+            }
+        }
+        let net = self.network_id();
+        for (key, url) in [("node_url", &self.klever.node_url), ("api_url", &self.klever.api_url)] {
+            let url = url.trim();
+            if !url.contains("klever.org") {
+                continue;
+            }
+            let url_net = detect_network_id(url);
+            if url_net != net {
+                anyhow::bail!(
+                    "the node runs on {net} (network_id / node_url) but klever.{key} \
+                     ({url}) is a {url_net} endpoint. Set node_url, api_url and \
+                     contract_address for the same network (network_id is \
+                     auto-detected from node_url; an explicit one must agree)."
+                );
+            }
+        }
+        let contract = self.klever.contract_address.trim();
+        let contract_net = if contract == MAINNET_CONTRACT_ADDRESS {
+            "mainnet"
+        } else if contract == TESTNET_CONTRACT_ADDRESS {
+            "testnet"
+        } else {
+            return Ok(());
+        };
+        if contract_net != net {
+            anyhow::bail!(
+                "klever.contract_address is the official {contract_net} contract but the \
+                 node runs on {net} (network_id / node_url). Use the {net} contract \
+                 address, or switch node_url and api_url to {contract_net}."
+            );
+        }
+        Ok(())
+    }
+
     pub fn validate(&mut self) -> Result<()> {
         self.warn_if_non_https_klever_url();
+        self.validate_network_consistency()?;
         // Spec 13 §4.2 (l2-node 0.46.5+): refuse to start in the
         // both-empty case. An operator with `bootstrap_nodes = []` AND
         // `sc_discovery.enabled = false` has no way to discover peers
@@ -3647,15 +3706,7 @@ impl Config {
         if self.api.listen_port == self.network.listen_port {
             anyhow::bail!("api.listen_port and network.listen_port must be different");
         }
-        // Validate network_id if explicitly set
-        if let Some(ref nid) = self.network.network_id {
-            if nid != "mainnet" && nid != "testnet" {
-                anyhow::bail!(
-                    "network.network_id must be \"mainnet\" or \"testnet\", got \"{}\"",
-                    nid
-                );
-            }
-        }
+        // network_id values are checked in validate_network_consistency().
         // Validate media-handler tunables (v0.40). Two classes of check:
         //
         //   HARD REJECTS — values that produce broken runtime behavior:
@@ -4190,8 +4241,10 @@ bootstrap_nodes = []
 max_peers = 50
 enable_mdns = true
 # Network isolation: auto-detected from klever.node_url if not set.
-# Valid values: "testnet", "mainnet".
-# network_id = "testnet"
+# Valid values: "testnet", "mainnet". Must match [klever] below: the node
+# refuses to start when it names a different network than node_url or
+# contract_address. To run on testnet, change [klever], not this line.
+# network_id = "mainnet"
 
 [network.discovery]
 # Drop dial-candidate peers whose on-chain `lastAnchorAt` is older than
@@ -4283,9 +4336,15 @@ rebroadcast_interval_secs = 3600
 denylist = []
 
 [klever]
-node_url = ""
-api_url = ""
-contract_address = ""
+# Klever mainnet + the official Ogmara KApp contract (prefilled).
+# network_id is auto-detected from node_url (see [network] above).
+node_url = "https://node.mainnet.klever.org"
+api_url = "https://api.mainnet.klever.org"
+contract_address = "klv1qqqqqqqqqqqqqpgq8c9yag9vuc2pe64fwvqsq9e8ul8w5zuglf5qfgh7z3"
+# Testnet instead — replace the three lines above and set start_block = 9100000:
+# node_url = "https://node.testnet.klever.org"
+# api_url = "https://api.testnet.klever.org"
+# contract_address = "klv1qqqqqqqqqqqqqpgq0ja2j7xwz843ryfsk9vlz6xzsaak590h6pgq7nwr02"
 scan_interval_ms = 3000
 # Skip blocks before SC deployment (saves hours on first sync).
 # Only used when chain cursor is 0 (fresh node). Ignored once scanning has started.
@@ -5922,6 +5981,67 @@ mod tests {
                 needle
             );
         }
+    }
+
+    #[test]
+    fn default_toml_is_mainnet_ready() {
+        // A fresh `ogmara-node init` / docker first start must come up on
+        // mainnet against the official contract without hand-editing [klever].
+        let mut c: Config = toml::from_str(&Config::default_toml()).unwrap();
+        assert_eq!(c.klever.node_url, "https://node.mainnet.klever.org");
+        assert_eq!(c.klever.api_url, "https://api.mainnet.klever.org");
+        assert_eq!(c.klever.contract_address, MAINNET_CONTRACT_ADDRESS);
+        c.apply_migrations();
+        c.validate().unwrap();
+        assert_eq!(c.network.network_id.as_deref(), Some("mainnet"));
+        assert_eq!(c.klever.start_block, MAINNET_DEFAULT_START_BLOCK);
+    }
+
+    #[test]
+    fn mixed_network_configs_are_refused() {
+        let base = || -> Config { toml::from_str(&Config::default_toml()).unwrap() };
+        // Uncommenting only `network_id = "testnet"` on the mainnet template.
+        let mut a = base();
+        a.network.network_id = Some("testnet".into());
+        assert!(a.validate().is_err());
+        // Testnet URLs with the mainnet contract left in place.
+        let mut b = base();
+        b.klever.node_url = "https://node.testnet.klever.org".into();
+        b.apply_migrations();
+        assert!(b.validate().is_err());
+        // Mainnet with the testnet contract.
+        let mut c = base();
+        c.klever.contract_address = TESTNET_CONTRACT_ADDRESS.into();
+        assert!(c.validate().is_err());
+        // A complete testnet switch is accepted.
+        let mut d = base();
+        d.klever.node_url = "https://node.testnet.klever.org".into();
+        d.klever.api_url = "https://api.testnet.klever.org".into();
+        d.klever.contract_address = TESTNET_CONTRACT_ADDRESS.into();
+        d.apply_migrations();
+        d.validate().unwrap();
+        // A testnet api_url left on a mainnet node_url.
+        let mut f = base();
+        f.klever.api_url = "https://api.testnet.klever.org".into();
+        assert!(f.validate().is_err());
+        // An invalid network_id gets the value error, not a mismatch.
+        let mut g = base();
+        g.network.network_id = Some("devnet".into());
+        assert!(g.validate().unwrap_err().to_string().contains("must be \"mainnet\" or \"testnet\""));
+        // Self-hosted Klever URL WITHOUT network_id auto-detects mainnet, so
+        // the testnet contract is refused (the operator must set network_id).
+        let mut h = base();
+        h.klever.node_url = "http://10.0.0.5:8080".into();
+        h.klever.contract_address = TESTNET_CONTRACT_ADDRESS.into();
+        h.apply_migrations();
+        assert!(h.validate().is_err());
+        // A self-hosted Klever URL is not judged by its name.
+        let mut e = base();
+        e.klever.node_url = "http://10.0.0.5:8080".into();
+        e.klever.api_url = "http://10.0.0.5:9090".into();
+        e.klever.contract_address = TESTNET_CONTRACT_ADDRESS.into();
+        e.network.network_id = Some("testnet".into());
+        e.validate().unwrap();
     }
 
     #[test]

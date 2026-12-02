@@ -18,7 +18,7 @@ docker pull ogmara/ogmara:l2-node-latest
 mkdir -p ~/ogmara-node
 curl -sO https://raw.githubusercontent.com/Ogmara/l2-node/main/ogmara.example.toml
 mv ogmara.example.toml ~/ogmara-node/ogmara.toml
-# Edit ~/ogmara-node/ogmara.toml if needed (testnet defaults are pre-filled)
+# Edit ~/ogmara-node/ogmara.toml if needed (mainnet defaults are pre-filled)
 
 # Start the node
 docker run -d \
@@ -85,14 +85,14 @@ sudo ufw allow 41720/tcp  # libp2p TCP (fallback)
 
 ## Configuration
 
-See [ogmara.example.toml](ogmara.example.toml) for all options. The example config comes with **testnet defaults** pre-filled — just start the node and it works.
+See [ogmara.example.toml](ogmara.example.toml) for all options. The example config (and the config `ogmara-node init` / the Docker image generate on first start) comes with **mainnet** pre-filled: Klever mainnet node/API URLs and the official Ogmara contract. Just start the node and it works.
 
-For mainnet, uncomment the mainnet section in the config file.
+For testnet, swap the `[klever]` values for the commented testnet lines in the config file.
 
 | Setting | Default | Description |
 |---------|---------|-------------|
-| `klever.contract_address` | testnet SC | Ogmara KApp smart contract |
-| `klever.scan_interval_ms` | 60000 | Chain scan interval (60s, rate-limit safe) |
+| `klever.contract_address` | mainnet SC | Ogmara KApp smart contract |
+| `klever.scan_interval_ms` | 3000 | Chain scan interval (ms) |
 | `network.listen_port` | 41720 | libp2p port |
 | `api.listen_port` | 41721 | REST/WS API port |
 | `api.listen_addr` | 127.0.0.1 | Bind address (use 0.0.0.0 for direct access) |

@@ -667,6 +667,11 @@ pub mod cf {
 pub mod state_keys {
     /// Last processed Klever block height (u64 big-endian).
     pub const CHAIN_CURSOR: &[u8] = b"chain_cursor";
+    /// Which chain this data directory holds: `"{network_id}|{contract}"`
+    /// (UTF-8), written on the first start with a contract configured
+    /// (l2-node 0.155.0). A later start with a different pair refuses to
+    /// run instead of mixing two networks' state in one store.
+    pub const CHAIN_BINDING: &[u8] = b"chain_binding";
     /// Sentinel: set to 1 once the first repair pass has filled
     /// `ANCHORED_STATE` from the SC (l2-node 0.148.0). Sealing waits for it.
     pub const ANCHORED_STATE_MIGRATED_V1: &[u8] = b"migration_anchored_state_v1";

@@ -963,6 +963,10 @@ impl Node {
         // never written. See spec 11-snapshot-sync.md §5a.6.
         let storage = check_snapshot_apply_recovery(storage, &db_path)?;
 
+        // Refuse to run a data directory against another network's chain
+        // before anything (scanner, gossip, migrations) writes to it.
+        check_chain_binding(&storage, &config)?;
+
         // Load or generate node identity key
         let signing_key = load_or_generate_key(&storage)?;
         let node_id = crypto::compute_node_id(&signing_key.verifying_key());
@@ -3082,6 +3086,69 @@ fn load_or_generate_key(storage: &Storage) -> Result<SigningKey> {
     }
 }
 
+/// Bind the data directory to one chain (l2-node 0.155.0).
+///
+/// The store does not otherwise record which network or contract its
+/// state came from, and the scanner resumes from the stored cursor
+/// whatever `[klever]` now says. Since 0.155.0 a regenerated config (e.g.
+/// a Docker container recreated without a mounted `ogmara.toml`) points at
+/// mainnet, so a testnet data directory would silently start taking
+/// mainnet events on top of testnet history. This refuses that:
+///
+/// - With no contract configured the scanner is off; nothing is checked
+///   or written.
+/// - A stored binding must equal `"{network_id}|{contract}"`.
+/// - No binding yet but a non-zero chain cursor (a directory from before
+///   0.155.0): on the official mainnet contract, a cursor below
+///   `MAINNET_DEFAULT_START_BLOCK` cannot be mainnet data — mainnet
+///   nodes start there and nothing Ogmara-related happened before it —
+///   so it is refused. Anything else is bound to the current config.
+/// - A fresh directory is bound to the current config.
+fn check_chain_binding(storage: &Storage, config: &Config) -> Result<()> {
+    use crate::config::{MAINNET_CONTRACT_ADDRESS, MAINNET_DEFAULT_START_BLOCK};
+    use crate::storage::schema::cf;
+
+    let contract = config.klever.contract_address.trim();
+    if contract.is_empty() {
+        return Ok(());
+    }
+    let want = format!("{}|{}", config.network_id(), contract);
+    let wipe_hint = "If the config is wrong, restore the [klever] / network_id the \
+                     node ran with before. If this data directory really is from the \
+                     other network, use a fresh data_dir — but FIRST back up the node \
+                     identity, which lives in this data directory: `ogmara-node -c \
+                     <config> export-key -o <file OUTSIDE the data directory>`, then \
+                     `import-key -i <file>` with the new data_dir (on systemd hosts run \
+                     both as the service user: `sudo -u ogmara ...`). Otherwise the node \
+                     gets a new node_id and loses its on-chain registration.";
+    if let Some(have) = storage.get_cf(cf::NODE_STATE, state_keys::CHAIN_BINDING)? {
+        let have = String::from_utf8_lossy(&have);
+        if have != want {
+            anyhow::bail!(
+                "data directory belongs to {have} (network|contract) but the config \
+                 says {want}. Refusing to mix two chains in one store. {wipe_hint} \
+                 If the network and contract really did not change (e.g. a corrected \
+                 network_id on a self-hosted setup), run `ogmara-node db rebind` with \
+                 the node stopped."
+            );
+        }
+        return Ok(());
+    }
+    let cursor = storage.get_chain_cursor()?;
+    if cursor > 0 && contract == MAINNET_CONTRACT_ADDRESS && cursor < MAINNET_DEFAULT_START_BLOCK {
+        anyhow::bail!(
+            "config is for the mainnet contract but the data directory's chain cursor \
+             is {cursor}, below the mainnet start block {MAINNET_DEFAULT_START_BLOCK}: \
+             it holds another network's data (most likely testnet). {wipe_hint} \
+             (A mainnet node that was still syncing from genesis loses nothing by \
+             starting fresh: there is no Ogmara data before that block.)"
+        );
+    }
+    storage.put_cf(cf::NODE_STATE, state_keys::CHAIN_BINDING, want.as_bytes())?;
+    info!(binding = %want, cursor, "Bound data directory to chain");
+    Ok(())
+}
+
 /// Detect and recover from a half-applied snapshot bootstrap (Phase 2).
 ///
 /// On boot, if `SNAPSHOT_ROLLBACK_DIR` is set in NODE_STATE but
@@ -3574,5 +3641,59 @@ mod snapshot_subscribe_tests {
         // A closed receiver stops early instead of erroring.
         drop(rx);
         assert_eq!(enqueue_channel_subscriptions(&storage, &tx, SNAPSHOT_SUBSCRIBE_CAP), 0);
+    }
+}
+
+#[cfg(test)]
+mod chain_binding_tests {
+    //! l2-node 0.155.0: a data directory is bound to one network+contract.
+    use super::*;
+    use crate::config::{MAINNET_CONTRACT_ADDRESS, MAINNET_DEFAULT_START_BLOCK, TESTNET_CONTRACT_ADDRESS};
+
+    fn cfg(net: &str, contract: &str) -> Config {
+        let mut c: Config = toml::from_str(&Config::default_toml()).unwrap();
+        c.network.network_id = Some(net.into());
+        c.klever.contract_address = contract.into();
+        c
+    }
+
+    #[test]
+    fn fresh_dir_binds_and_rejects_other_chain() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let s = Storage::open(dir.path()).unwrap();
+        check_chain_binding(&s, &cfg("testnet", TESTNET_CONTRACT_ADDRESS)).unwrap();
+        // Same pair again: fine.
+        check_chain_binding(&s, &cfg("testnet", TESTNET_CONTRACT_ADDRESS)).unwrap();
+        // A regenerated mainnet config on the testnet directory: refused.
+        assert!(check_chain_binding(&s, &cfg("mainnet", MAINNET_CONTRACT_ADDRESS)).is_err());
+        // Scanner off (no contract): no check, no write.
+        check_chain_binding(&s, &cfg("mainnet", "")).unwrap();
+    }
+
+    #[test]
+    fn legacy_dir_below_mainnet_start_is_refused_on_mainnet() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let s = Storage::open(dir.path()).unwrap();
+        s.set_chain_cursor(14_126_400).unwrap(); // a testnet-height cursor, no binding
+        assert!(check_chain_binding(&s, &cfg("mainnet", MAINNET_CONTRACT_ADDRESS)).is_err());
+        // Nothing was bound by the refused attempt; the testnet config still binds.
+        check_chain_binding(&s, &cfg("testnet", TESTNET_CONTRACT_ADDRESS)).unwrap();
+    }
+
+    #[test]
+    fn legacy_dir_at_exact_mainnet_start_binds() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let s = Storage::open(dir.path()).unwrap();
+        s.set_chain_cursor(MAINNET_DEFAULT_START_BLOCK).unwrap();
+        check_chain_binding(&s, &cfg("mainnet", MAINNET_CONTRACT_ADDRESS)).unwrap();
+    }
+
+    #[test]
+    fn legacy_mainnet_dir_binds() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let s = Storage::open(dir.path()).unwrap();
+        s.set_chain_cursor(MAINNET_DEFAULT_START_BLOCK + 50_000).unwrap();
+        check_chain_binding(&s, &cfg("mainnet", MAINNET_CONTRACT_ADDRESS)).unwrap();
+        assert!(check_chain_binding(&s, &cfg("testnet", TESTNET_CONTRACT_ADDRESS)).is_err());
     }
 }
