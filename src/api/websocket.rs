@@ -452,6 +452,18 @@ async fn handle_public_ws(socket: WebSocket, state: Arc<AppState>) {
 mod tests {
     use super::*;
 
+    /// `submit_ws_envelope` re-encodes the client's JSON envelope with
+    /// `rmp_serde::to_vec`, not `to_vec_named` (wire-format rule,
+    /// l2-node 0.156.0 plan 3B): safe only because a `serde_json::Value`
+    /// object always encodes as a MessagePack MAP, whatever the encoder's
+    /// struct setting. Pins that.
+    #[test]
+    fn ws_json_envelope_reencodes_as_a_map() {
+        let v = serde_json::json!({"version": 2, "msg_type": 0x3A, "payload": [1, 2, 3]});
+        let bytes = rmp_serde::to_vec(&v).unwrap();
+        assert_eq!(bytes[0], 0x83, "fixmap with 3 entries");
+    }
+
     #[tokio::test]
     async fn ws_auth_frame_carries_the_pchansync_claim() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -553,6 +565,8 @@ mod erased_on_arrival_tests {
             payload,
             signature: sig.to_bytes().to_vec(),
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         }
     }
 

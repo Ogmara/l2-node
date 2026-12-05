@@ -155,7 +155,7 @@ pub fn load_alert_signing_key(
     let key = SigningKey::from_bytes(&key_bytes);
     // Zeroize both the decoded Vec and the intermediate array — same
     // discipline as the anchor-wallet-key block in `node.rs`. `SigningKey`
-    // itself is ZeroizeOnDrop (ed25519-dalek 2.x), and `secret` zeroizes
+    // itself is ZeroizeOnDrop (ed25519-dalek, default `zeroize` feature), and `secret` zeroizes
     // when it drops at the end of this function.
     bytes.fill(0);
     key_bytes.fill(0);
@@ -279,6 +279,8 @@ pub async fn dispatch_ogmara_channel_alert(
         payload: payload_bytes,
         signature: signature.to_bytes().to_vec(),
         relay_path: Vec::new(),
+        sig_alg: None,
+        signer_pk: None,
     };
     let envelope_bytes = match envelope.to_bytes() {
         Ok(b) => b,
@@ -370,7 +372,7 @@ mod tests {
     #[test]
     fn env_override_takes_precedence_over_path() {
         let _guard = ENV_VAR_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        let key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+        let key = crate::crypto::generate_keypair();
         let hex_key = hex::encode(key.to_bytes());
         // SAFETY: test-only env var write, serialized by `ENV_VAR_TEST_LOCK`.
         unsafe { std::env::set_var("OGMARA_ALERT_SIGNING_KEY", &hex_key) };
@@ -416,7 +418,7 @@ mod tests {
 
         let identity = crate::storage::identity::IdentityResolver::new(storage.clone());
         let (gossip_tx, mut gossip_rx) = mpsc::unbounded_channel();
-        let signing_key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+        let signing_key = crate::crypto::generate_keypair();
         let wallet_address =
             crate::crypto::pubkey_to_address(&signing_key.verifying_key()).unwrap();
         let dispatcher = AlertChannelDispatcher::new(

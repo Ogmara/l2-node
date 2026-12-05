@@ -286,6 +286,208 @@ pub(crate) fn purge_unauthorized_device_registrations(storage: &Storage, network
     Ok(purge.len())
 }
 
+/// Bindings the directory rebuild re-applies per wallet: its NEWEST by
+/// `(ts, msg_id)` index order (security audit round 1, finding 3: a hostile wallet seeded
+/// with many back-dated bindings must not stall the rebuild).
+pub(crate) const REBUILD_BINDINGS_PER_WALLET: usize = 2048;
+
+/// How long the rebuild holds `Storage::enc_key_lock` before letting live
+/// 0x36/0x37 writers in (auditor round 2, W3; security audit round 2, W2: a
+/// hostile wallet's ~3k envelopes under one take stalled them for seconds,
+/// and a count-based batch of a heavy wallet still held it ~300 ms).
+/// Splitting is safe: each apply commits atomically and the directory does
+/// not depend on order.
+const REBUILD_LOCK_SLICE: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// One-time rebuild of the device enc-key directory (l2-node 0.156.0,
+/// `messages::enc_keys`). Before 0.156.0 the tombstone reaper deleted a
+/// revoke's row after 7 days, a revoke lost last-write-wins to a NEWER
+/// binding of the same key (so a client re-publishing its revoked key got it
+/// active again, superseding the device's newer key on the way), and rows
+/// carried no `claim_id`. The signed envelopes are kept
+/// (`IDENTITY_ENVELOPES` → `MESSAGES`), so per wallet, under
+/// `Storage::enc_key_lock` (released every [`REBUILD_LOCK_SLICE`]):
+/// 1. its earliest `MAX_ENC_REVOKED_PER_WALLET` `DeviceEncRevoke`s are
+///    re-applied (absorbing; moves the old in-CF revoke rows to
+///    `DEVICE_ENC_REVOKED`);
+/// 2. its newest [`REBUILD_BINDINGS_PER_WALLET`] `DeviceEncBinding`s are
+///    re-applied: fills in each row's own binding (`claim_id`, signature,
+///    history) and recomputes every device — undoing supersedes by bindings
+///    signed after their key's revoke.
+///
+/// Pre-0.156 supersede tombstones (no `claim_id`, `ts` borrowed from the
+/// successor) need no pass of their own: `enc_keys` never lets one win a
+/// device until its own binding is re-applied.
+///
+/// Every envelope's wallet claim is re-verified first (security audit round
+/// 1, finding 2): a pre-0.156 node ignored unknown payload fields, so it may
+/// hold a v1 claim with KEM fields a third party appended. One that fails is
+/// skipped and dropped from `IDENTITY_ENVELOPES`, so this node stops serving
+/// it (the envelope itself stays in `MESSAGES`). So is a re-encoded copy of
+/// a claim already recorded in `DEVICE_ENC_CLAIMS` (security audit round 2,
+/// W1); the first envelope seen for a claim is recorded there.
+///
+/// Runs on its own thread after start (the directory stays usable meanwhile:
+/// legacy revoke rows still count as revoked); resumes after the last
+/// finished wallet (`ENC_KEY_DIRECTORY_REBUILD_CURSOR`); sets the sentinel
+/// once the whole index was walked. Idempotent. Returns `(revokes, bindings)`
+/// re-applied.
+pub(crate) fn rebuild_enc_key_directory(storage: &Storage, network: &str) -> Result<(usize, usize)> {
+    use crate::messages::types::MessageType;
+    use crate::storage::schema::cf;
+    // Key tail after the wallet: 0xFF, msg_type, ts (8 B), msg_id (32 B).
+    const TAIL: usize = 1 + 1 + 8 + 32;
+    let mut totals = (0usize, 0usize);
+    // Resume after the last finished wallet: `wallet ‖ 0xFF ‖ 0xFF` sorts
+    // after every identity key of that wallet.
+    let mut after: Option<Vec<u8>> = storage.get_cf(cf::NODE_STATE, state_keys::ENC_KEY_DIRECTORY_REBUILD_CURSOR)?.map(|mut w| {
+        w.extend_from_slice(&[0xFF, 0xFF]);
+        w
+    });
+    let mut current = RebuildWallet::default();
+    loop {
+        let page = match &after {
+            None => storage.prefix_iter_cf(cf::IDENTITY_ENVELOPES, &[], DEVICE_PURGE_PAGE)?,
+            Some(k) => storage.prefix_iter_cf_after(cf::IDENTITY_ENVELOPES, k, &[], DEVICE_PURGE_PAGE)?,
+        };
+        let done = page.len() < DEVICE_PURGE_PAGE;
+        for (key, _) in &page {
+            if key.len() <= TAIL || key[key.len() - TAIL] != 0xFF {
+                continue;
+            }
+            let w = key.len() - TAIL;
+            let Ok(wallet) = std::str::from_utf8(&key[..w]) else { continue };
+            if current.wallet.as_deref() != Some(wallet) {
+                let n = current.finish(storage, network)?;
+                totals = (totals.0 + n.0, totals.1 + n.1);
+                current = RebuildWallet { wallet: Some(wallet.to_string()), ..Default::default() };
+            }
+            let t = key[w + 1];
+            let ts = u64::from_be_bytes(key[w + 2..w + 10].try_into().unwrap_or_default());
+            let Ok(msg_id) = <[u8; 32]>::try_from(&key[w + 10..]) else { continue };
+            if t == MessageType::DeviceEncRevoke as u8 {
+                // Earliest first (index order); the earliest revoke decides.
+                if current.revokes.len() < crate::messages::enc_keys::MAX_ENC_REVOKED_PER_WALLET {
+                    current.revokes.push((ts, msg_id));
+                }
+            } else if t == MessageType::DeviceEncBinding as u8 {
+                // Index order is ascending: keep the newest window.
+                current.bindings.push_back((ts, msg_id));
+                if current.bindings.len() > REBUILD_BINDINGS_PER_WALLET {
+                    current.bindings.pop_front();
+                }
+            }
+        }
+        if done {
+            break;
+        }
+        after = page.last().map(|(k, _)| k.clone());
+    }
+    let n = current.finish(storage, network)?;
+    totals = (totals.0 + n.0, totals.1 + n.1);
+    storage.put_cf(cf::NODE_STATE, state_keys::ENC_KEY_DIRECTORY_REBUILT_V1, &1u64.to_be_bytes())?;
+    storage.delete_cf(cf::NODE_STATE, state_keys::ENC_KEY_DIRECTORY_REBUILD_CURSOR)?;
+    Ok(totals)
+}
+
+/// One wallet's enc-key envelopes collected by [`rebuild_enc_key_directory`]
+/// (index keys only, bounded by the per-wallet caps).
+#[derive(Default)]
+struct RebuildWallet {
+    wallet: Option<String>,
+    revokes: Vec<(u64, [u8; 32])>,
+    bindings: std::collections::VecDeque<(u64, [u8; 32])>,
+}
+
+impl RebuildWallet {
+    /// Re-verify and re-apply this wallet's envelopes, then persist the
+    /// resume cursor. A wallet with no enc-key envelopes costs nothing.
+    fn finish(self, storage: &Storage, network: &str) -> Result<(usize, usize)> {
+        use crate::messages::enc_keys;
+        use crate::messages::envelope::Envelope;
+        use crate::messages::types::{DeviceEncBindingPayload, DeviceEncRevokePayload, MessageType, KEM_ALG_XWING768};
+        use crate::storage::schema::cf;
+        let Some(wallet) = self.wallet else { return Ok((0, 0)) };
+        if self.revokes.is_empty() && self.bindings.is_empty() {
+            return Ok((0, 0));
+        }
+        let mut guard = storage.enc_key_lock();
+        let mut taken = std::time::Instant::now();
+        // Load + re-verify (claim signature, wallet-authored). A failing
+        // envelope is dropped from the identity index, and so is a re-encoded
+        // copy of a recorded claim. Returns the envelope and its claim id.
+        let load = |msg_type: MessageType, ts: u64, msg_id: &[u8; 32]| -> Result<Option<(Envelope, [u8; 32])>> {
+            let Some(raw) = storage.get_message(msg_id)? else { return Ok(None) };
+            let env = rmp_serde::from_slice::<Envelope>(&raw).ok();
+            let ok = env.as_ref().is_some_and(|e| {
+                e.msg_type == msg_type
+                    && e.author == wallet
+                    && crate::messages::router::verify_enc_claim(network, e).is_ok()
+            });
+            let drop_index = || storage.delete_cf(cf::IDENTITY_ENVELOPES, &crate::storage::schema::encode_identity_envelope_key(&wallet, msg_type as u8, ts, msg_id));
+            if !ok {
+                warn!(%wallet, msg_id = %hex::encode(msg_id), "enc-key rebuild: stored envelope fails verification; no longer served");
+                drop_index()?;
+                return Ok(None);
+            }
+            let Some(claim_id) = env.as_ref().and_then(|e| crate::messages::router::enc_op_claim_id(network, e)) else {
+                return Ok(None);
+            };
+            if enc_keys::claim_envelope(storage, &wallet, &claim_id)?.is_some_and(|first| first != *msg_id) {
+                debug!(%wallet, msg_id = %hex::encode(msg_id), "enc-key rebuild: re-encoded copy of a recorded claim; no longer served");
+                drop_index()?;
+                return Ok(None);
+            }
+            // `apply_*` records the claim in the same batch as its change.
+            Ok(env.map(|e| (e, claim_id)))
+        };
+        let mut revokes = 0;
+        for (ts, id) in &self.revokes {
+            if taken.elapsed() >= REBUILD_LOCK_SLICE {
+                drop(guard);
+                guard = storage.enc_key_lock();
+                taken = std::time::Instant::now();
+            }
+            let Some((env, claim_id)) = load(MessageType::DeviceEncRevoke, *ts, id)? else { continue };
+            if let Ok(p) = rmp_serde::from_slice::<DeviceEncRevokePayload>(&env.payload) {
+                enc_keys::apply_revoke(storage, &wallet, &p.enc_pub, env.timestamp, &claim_id, &env.msg_id)?;
+                revokes += 1;
+            }
+        }
+        let mut bindings: Vec<_> = self.bindings.into_iter().collect();
+        bindings.sort();
+        let mut applied = 0;
+        for (ts, id) in &bindings {
+            if taken.elapsed() >= REBUILD_LOCK_SLICE {
+                drop(guard);
+                guard = storage.enc_key_lock();
+                taken = std::time::Instant::now();
+            }
+            let Some((env, claim_id)) = load(MessageType::DeviceEncBinding, *ts, id)? else { continue };
+            let Ok(p) = rmp_serde::from_slice::<DeviceEncBindingPayload>(&env.payload) else { continue };
+            if p.kem_alg.is_some_and(|a| a != KEM_ALG_XWING768) {
+                continue; // unknown KEM algorithm: refused live too
+            }
+            let (enc_pub, device_id) = (p.enc_pub.to_ascii_lowercase(), p.device_id.to_ascii_lowercase());
+            let kem_pub = p.kem_pub.as_deref().map(str::to_ascii_lowercase);
+            let b = enc_keys::Binding {
+                enc_pub: &enc_pub,
+                device_id: &device_id,
+                ts: env.timestamp,
+                claim_id,
+                msg_id: env.msg_id,
+                signature: &env.signature,
+                kem: p.kem_alg.zip(kem_pub.as_deref()),
+            };
+            enc_keys::apply_binding(storage, &wallet, &b, crate::messages::router::MAX_ENC_KEYS_PER_WALLET)?;
+            applied += 1;
+        }
+        drop(guard);
+        storage.put_cf(cf::NODE_STATE, state_keys::ENC_KEY_DIRECTORY_REBUILD_CURSOR, wallet.as_bytes())?;
+        Ok((revokes, applied))
+    }
+}
+
 #[cfg(test)]
 mod device_purge_tests {
     use super::*;
@@ -385,6 +587,8 @@ mod device_purge_tests {
             payload,
             signature: vec![0; 64],
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         s.store_message(&msg_id, &rmp_serde::to_vec_named(&env).unwrap()).unwrap();
         s.put_cf(
@@ -455,12 +659,45 @@ mod device_purge_tests {
 /// the way the DM reaper's Pass A has — every row in the batch is decoded
 /// and checked individually.
 ///
+/// Only SUPERSEDE tombstones (a device rotated to a new key) expire. An
+/// explicit revoke tombstone is kept forever since l2-node 0.156.0: once it
+/// was reaped, the next re-binding of that (possibly compromised) key made it
+/// active again.
+///
 /// **Critical invariant**: only a row with `"revoked": true` may EVER be
 /// deleted, regardless of `"ts"`. A row with `"revoked": false` (or the
 /// field absent/malformed) is an ACTIVE device encryption key — it has no
 /// TTL, and deleting one would break real E2E encryption for that device.
 /// Getting this backwards is the one way this reaper could cause an actual
 /// security regression rather than just a missed cleanup.
+/// Whether a `DEVICE_ENC_KEYS` row may be reaped at `cutoff_ms` — evaluated
+/// at planning AND again under `Storage::enc_key_lock` right before the
+/// delete (security audit round 1, finding 4: a concurrent recompute can
+/// reactivate a planned row).
+///
+/// Only a SUPERSEDE row expires, aged by when it was superseded
+/// (`revoked_at`; since l2-node 0.156.0 a row's `ts` is its OWN binding time,
+/// which can be far older). Never: an active key; a pre-0.156 explicit
+/// revoke row (it keeps the key revoked until the startup rebuild moves it);
+/// a row with KEM history (`kem_seen`) — a later explicit revoke of that
+/// `enc_pub` must still be able to retire its KEM keys.
+fn device_enc_row_reapable(record: &serde_json::Value, cutoff_ms: u64) -> bool {
+    if !record.get("revoked").and_then(|v| v.as_bool()).unwrap_or(false) {
+        return false;
+    }
+    if record.as_object().and_then(crate::messages::enc_keys::legacy_revoked_at).is_some() {
+        return false;
+    }
+    if record.get("kem_seen").and_then(|k| k.as_array()).is_some_and(|a| !a.is_empty()) {
+        return false;
+    }
+    record
+        .get("revoked_at")
+        .or_else(|| record.get("ts"))
+        .and_then(|v| v.as_u64())
+        .is_some_and(|t| t < cutoff_ms)
+}
+
 fn plan_device_enc_tombstone_reap(
     rows: &[(Vec<u8>, Vec<u8>)],
     cutoff_ms: u64,
@@ -481,14 +718,8 @@ fn plan_device_enc_tombstone_reap(
         let Ok(record) = serde_json::from_slice::<serde_json::Value>(value) else {
             continue; // malformed value — not this reaper's job to fix
         };
-        let revoked = record.get("revoked").and_then(|v| v.as_bool()).unwrap_or(false);
-        if !revoked {
-            continue; // ACTIVE key — never delete, regardless of age
-        }
-        let ts = record.get("ts").and_then(|v| v.as_u64());
-        match ts {
-            Some(ts) if ts < cutoff_ms => to_delete.push(key.clone()),
-            _ => {} // no ts, or not expired yet — leave it
+        if device_enc_row_reapable(&record, cutoff_ms) {
+            to_delete.push(key.clone());
         }
     }
     let mut next_cursor = last_key.to_vec();
@@ -541,7 +772,16 @@ fn reap_device_enc_tombstones(storage: &Storage, tombstone_retention_days: u64) 
     let (to_delete, next_cursor) =
         plan_device_enc_tombstone_reap(&rows, cutoff_ms, DEVICE_ENC_REAP_BATCH_LIMIT);
     for key in &to_delete {
-        let _ = storage.delete_cf(crate::storage::schema::cf::DEVICE_ENC_KEYS, key);
+        let _guard = storage.enc_key_lock();
+        let still = storage
+            .get_cf(crate::storage::schema::cf::DEVICE_ENC_KEYS, key)
+            .ok()
+            .flatten()
+            .and_then(|v| serde_json::from_slice::<serde_json::Value>(&v).ok())
+            .is_some_and(|r| device_enc_row_reapable(&r, cutoff_ms));
+        if still {
+            let _ = storage.delete_cf(crate::storage::schema::cf::DEVICE_ENC_KEYS, key);
+        }
     }
     match next_cursor {
         Some(nc) => {
@@ -1049,6 +1289,28 @@ impl Node {
             match purge_unauthorized_device_registrations(&storage, config.network_id()) {
                 Ok(n) => info!(purged = n, "Device-registration purge (removed K5 fallback) complete"),
                 Err(e) => warn!(error = %e, "Device-registration purge failed; will retry next start"),
+            }
+        }
+
+        // l2-node 0.156.0: rebuild the enc-key directory from the stored
+        // signed envelopes (revokes the old reaper deleted, keys re-bound
+        // after their revoke, supersedes they caused, missing msg_ids). Needs
+        // the IDENTITY_ENVELOPES index, like the purge above.
+        // Off the boot path (security audit round 1, finding 3): its own
+        // thread, per-wallet locking and a resume cursor.
+        if storage.get_stat(state_keys::ENC_KEY_DIRECTORY_REBUILT_V1)? == 0
+            && storage.get_stat(state_keys::IDENTITY_ENVELOPES_INDEXED)? > 0
+        {
+            let (rebuild_storage, network) = (storage.clone(), config.network_id().to_string());
+            let spawned = std::thread::Builder::new().name("enc-key-rebuild".into()).spawn(move || {
+                info!("Enc-key directory rebuild started");
+                match rebuild_enc_key_directory(&rebuild_storage, &network) {
+                    Ok((revokes, bindings)) => info!(revokes, bindings, "Enc-key directory rebuild complete"),
+                    Err(e) => warn!(error = %e, "Enc-key directory rebuild failed; resumes on the next start"),
+                }
+            });
+            if let Err(e) = spawned {
+                warn!(error = %e, "Enc-key directory rebuild could not start; retries on the next start");
             }
         }
 
@@ -2097,7 +2359,7 @@ impl Node {
                     // intermediate `[u8; 32]` array — neither is wrapped
                     // by secrecy, both currently hold the raw private
                     // key. SigningKey itself ZeroizeOnDrop per
-                    // ed25519-dalek 2.x, so `key`'s residence is bounded
+                    // ed25519-dalek (default `zeroize` feature), so `key`'s residence is bounded
                     // by its own scope. The hex source drops + zeroizes
                     // when `wallet_key_secret` falls out at the end of
                     // this block (Phase C Security Audit N2).
@@ -3066,7 +3328,7 @@ fn load_or_generate_key(storage: &Storage) -> Result<SigningKey> {
             let key = SigningKey::from_bytes(&key_bytes);
             // Zeroize both copies of the raw private key — the storage
             // Vec and the intermediate stack array. `SigningKey` itself
-            // is ZeroizeOnDrop per ed25519-dalek 2.x (Phase C Security
+            // is ZeroizeOnDrop per ed25519-dalek, default `zeroize` feature (Phase C Security
             // Audit N2 sibling-site fix).
             bytes.fill(0);
             key_bytes.fill(0);
@@ -3409,8 +3671,38 @@ mod device_enc_tombstone_reaper_tests {
     fn active(ts: u64) -> serde_json::Value {
         serde_json::json!({"ts": ts, "revoked": false})
     }
+    /// A SUPERSEDE tombstone (the device rotated to another key): the
+    /// only kind of revoked row that expires since l2-node 0.156.0.
     fn revoked(ts: u64) -> serde_json::Value {
-        serde_json::json!({"ts": ts, "revoked": true})
+        serde_json::json!({"ts": ts, "revoked": true, "superseded_by": "enc9"})
+    }
+
+    /// Security audit round 1, finding 4: a supersede row ages from when it
+    /// was superseded (`revoked_at`), not from its own (older) binding, and a
+    /// row with KEM history is kept for a later explicit revoke.
+    #[test]
+    fn reaps_by_supersede_time_and_keeps_kem_history() {
+        let rows = vec![
+            row("klv1alice", "enc1", serde_json::json!({"ts": 10, "revoked": true, "superseded": true, "revoked_at": 500})),
+            row("klv1alice", "enc2", serde_json::json!({"ts": 10, "revoked": true, "superseded": true, "revoked_at": 50})),
+            row("klv1alice", "enc3", serde_json::json!({"ts": 10, "revoked": true, "superseded": true, "revoked_at": 50, "kem_seen": [[5, "00"]]})),
+        ];
+        let (to_delete, _) = plan_device_enc_tombstone_reap(&rows, 100, 100);
+        assert_eq!(to_delete, vec![rows[1].0.clone()]);
+    }
+
+    #[test]
+    fn never_deletes_an_explicit_revoke() {
+        // l2-node 0.156.0: an explicit revoke row is what refuses a later
+        // re-binding of the key. Both the flagged form and the pre-0.156.0
+        // form (no supersede marker) are kept, however old.
+        let rows = vec![
+            row("klv1alice", "enc1", serde_json::json!({"ts": 0, "revoked": true, "revoked_at": 0, "revoked_explicit": true})),
+            row("klv1alice", "enc2", serde_json::json!({"ts": 0, "revoked": true, "revoked_at": 0})),
+            row("klv1alice", "enc3", serde_json::json!({"ts": 0, "revoked": true, "superseded": true})),
+        ];
+        let (to_delete, _) = plan_device_enc_tombstone_reap(&rows, u64::MAX, 100);
+        assert_eq!(to_delete, vec![rows[2].0.clone()], "only the supersede tombstone expires");
     }
 
     #[test]

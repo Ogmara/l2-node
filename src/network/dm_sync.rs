@@ -45,6 +45,18 @@
 //! unauthenticated, dm-sync is wallet-authorized (D2; protocol §8.4.3).
 //! A requester that sends no `revision` (0.152 and older) is served exactly
 //! the 0.152 page shape; an older responder ignores the field.
+//!
+//! **Revision 2 (l2-node 0.156.0, protocol §8.5.5a).** Revision 1 plus the
+//! wallet's `KeyVaultSyncV2` (0x3A). The head is four units in a fixed order
+//! — 0x3A, 0x38, 0x33 (each with its delegation) and ALL selected DM key
+//! envelopes as one unit — and may span pages: a unit that does not fit the
+//! page is DEFERRED (never skipped or split) and the position travels in
+//! [`DmCursor::head`] ([`build_response`]). A responder serves the revision
+//! it is asked for and never more: hybrid wraps (`wrap_alg`) and 0x3A are
+//! withheld from a revision-1 request, because a 0.153–0.155 node treats
+//! them as Invalid. Every response echoes the revision it served
+//! ([`DmSyncResponse::revision`]), which the requester uses to tell "head
+//! complete" from "v1 backfilled".
 
 use serde::{Deserialize, Serialize};
 use tracing::warn;
@@ -78,10 +90,15 @@ pub const DM_EDIT_DELETE_CAP: usize = 1_000;
 /// ride-along pushed it past 200 envelopes.
 pub const MAX_ENVELOPES_PER_PAGE_WITH_RIDE_ALONGS: usize =
     MAX_ENVELOPES_PER_RESPONSE + DM_EDIT_DELETE_CAP;
-/// The dm-sync revision this node speaks (l2-node 0.153.0, G4): the
-/// first-page vault / settings / DM key envelopes and the last-page DM
-/// reaction ride-along (see the module doc). Sent in every request.
-pub const DM_SYNC_REVISION: u8 = 1;
+/// Revision 1 (l2-node 0.153.0, G4): the first-page vault / settings / DM
+/// key envelopes and the last-page DM reaction ride-along (module doc).
+pub const DM_SYNC_REVISION_1: u8 = 1;
+/// Revision 2 (l2-node 0.156.0): revision 1 plus the vault v2 (0x3A), hybrid
+/// DM wraps and the multi-page head (module doc).
+pub const DM_SYNC_REVISION_2: u8 = 2;
+/// The dm-sync revision this node speaks. Sent in every request; a responder
+/// serves `min(request.revision, DM_SYNC_REVISION)`.
+pub const DM_SYNC_REVISION: u8 = DM_SYNC_REVISION_2;
 /// Max DM-scope key envelopes (0x61) the revision-1 first page carries,
 /// across all of the wallet's conversations (most recently active first).
 pub const DM_KEY_ENVELOPE_CAP: usize = 1_000;
@@ -92,8 +109,15 @@ pub const DM_KEY_ENVELOPE_CAP: usize = 1_000;
 pub const DM_KEYS_PER_AUTHOR: usize = 32;
 /// Per author, max key envelopes served per DEVICE (its newest epochs).
 pub const DM_KEYS_PER_DEVICE: usize = 8;
-/// Per author, max distinct devices visited (one seek each).
+/// Per author, max distinct devices visited.
 pub const DM_KEY_DEVICES_PER_AUTHOR: usize = 16;
+/// Max `channel_keys` rows the key-envelope head EXAMINES (served or
+/// withheld), across all conversations (l2-node 0.156.0, protocol
+/// §8.5.5a): withheld hybrid wraps do not count toward the serve caps, so
+/// without this a revision-1 request could walk every row of the wallet.
+pub const DM_KEY_SCAN_CAP: usize = 4 * DM_KEY_ENVELOPE_CAP;
+/// Per author and conversation, max `channel_keys` rows examined.
+pub const DM_KEY_SCAN_PER_AUTHOR: usize = 4 * DM_KEYS_PER_AUTHOR;
 /// Max `DirectMessageReaction`s the revision-1 last page carries (newest
 /// first per conversation, most recently active conversation first).
 pub const DM_REACTION_CAP: usize = 2_000;
@@ -103,21 +127,23 @@ pub const DM_REACTION_SCAN_CAP: usize = 4 * DM_REACTION_CAP;
 /// Max envelopes of the revision-1 first-page head: vault + settings, up to
 /// two device delegations, and the key envelopes.
 pub const DM_HEAD_CAP: usize = 4 + DM_KEY_ENVELOPE_CAP;
-/// The most envelopes an honest revision-1 responder puts on one page
-/// (round-1 audit N2): the primary page, plus the head only on the FIRST
-/// page (the request had no cursor), plus the edit/delete and reaction
-/// ride-alongs only on the FINAL page (`has_more = false`). A revision-0
-/// responder's pages are always within this bound.
-pub fn max_page_envelopes(first_page: bool, final_page: bool) -> usize {
-    let mut n = if final_page {
+/// Max envelopes of the revision-2 head per SESSION (l2-node 0.156.0): the
+/// three records (0x3A, 0x38, 0x33), up to three delegations, and the key
+/// envelopes (6 + 1,000: the revision-1 head plus the vault v2 and its
+/// delegation). Covers a revision-1 responder's single-page head too.
+pub const DM_HEAD_CAP_V2: usize = DM_HEAD_CAP + 2;
+/// The most envelopes an honest responder puts on one page (round-1 audit
+/// N2): the primary page, plus `head_allowance` (what is left of the head
+/// allowance on a page that may carry head units — the first page, or one
+/// requested with a head cursor; `0` otherwise), plus the edit/delete and
+/// reaction ride-alongs only on the FINAL page (`has_more = false`).
+pub fn max_page_envelopes(head_allowance: usize, final_page: bool) -> usize {
+    let n = if final_page {
         MAX_ENVELOPES_PER_PAGE_WITH_RIDE_ALONGS + DM_REACTION_CAP
     } else {
         MAX_ENVELOPES_PER_RESPONSE
     };
-    if first_page {
-        n += DM_HEAD_CAP;
-    }
-    n
+    n + head_allowance
 }
 /// Wire bytes of the vault / settings envelopes charged as ONE extra unit of
 /// the responder's rolling budget (l2-node 0.153.0). The budget otherwise
@@ -169,11 +195,12 @@ pub fn is_dm_type(msg_type: u8) -> bool {
     ) || is_dm_sync_v1_type(msg_type)
 }
 
-/// The types dm-sync revision 1 adds (l2-node 0.153.0, G4):
+/// The types dm-sync revisions 1 and 2 add (l2-node 0.153.0, G4):
 /// `DirectMessageReaction` (0x08), `SettingsSync` (0x33), `KeyVaultSync`
 /// (0x38), `ChannelKeyEnvelope` (0x61, DM scope only) and — so a vault or
 /// settings blob signed by a delegated device can be verified on a fresh
-/// node (round-1 audit W2) — the wallet's own `DeviceDelegation` (0x31).
+/// node (round-1 audit W2) — the wallet's own `DeviceDelegation` (0x31);
+/// revision 2 (l2-node 0.156.0) adds `KeyVaultSyncV2` (0x3A).
 pub fn is_dm_sync_v1_type(msg_type: u8) -> bool {
     use crate::messages::types::MessageType;
     matches!(
@@ -182,15 +209,16 @@ pub fn is_dm_sync_v1_type(msg_type: u8) -> bool {
             MessageType::DirectMessageReaction
                 | MessageType::SettingsSync
                 | MessageType::KeyVaultSync
+                | MessageType::KeyVaultSyncV2
                 | MessageType::ChannelKeyEnvelope
                 | MessageType::DeviceDelegation
         )
     )
 }
 
-/// The revision-1 HEAD types: what a first page carries before the DMs and
-/// what a cancelled fanout sibling's first page still contributes (round-1
-/// audit N7) — all apply order-independently (LWW / first-write-wins).
+/// The HEAD types: what head pages carry before the DMs and what a cancelled
+/// fanout sibling's first page still contributes (round-1 audit N7) — all
+/// apply order-independently (LWW / first-write-wins).
 pub fn is_dm_sync_head_type(msg_type: u8) -> bool {
     use crate::messages::types::MessageType;
     matches!(
@@ -198,6 +226,7 @@ pub fn is_dm_sync_head_type(msg_type: u8) -> bool {
         Some(
             MessageType::SettingsSync
                 | MessageType::KeyVaultSync
+                | MessageType::KeyVaultSyncV2
                 | MessageType::ChannelKeyEnvelope
                 | MessageType::DeviceDelegation
         )
@@ -235,7 +264,7 @@ fn is_device_address(addr: &str) -> bool {
 ///    `wallet` authored it (`key_scope == conversation_id(wallet, peer)`) or
 ///    names `wallet` as the `peer` (the router then proves `key_scope ==
 ///    conversation_id(author, wallet)`);
-///  * `SettingsSync` / `KeyVaultSync` — authored by `wallet` itself or by a
+///  * `SettingsSync` / `KeyVaultSync` / `KeyVaultSyncV2` — authored by `wallet` itself or by a
 ///    device (`ogd1…`) this node maps to `wallet`; another wallet, or a
 ///    device it maps to ANOTHER wallet, is `Foreign`; an unknown device is
 ///    `Neutral` (the router would file it under the device address, never
@@ -283,7 +312,7 @@ pub fn dm_envelope_fit(storage: &Storage, wallet: &str, env_bytes: &[u8]) -> DmS
                 DmSyncFit::Foreign
             }
         }
-        MessageType::SettingsSync | MessageType::KeyVaultSync => {
+        MessageType::SettingsSync | MessageType::KeyVaultSync | MessageType::KeyVaultSyncV2 => {
             if env.author == wallet {
                 return DmSyncFit::Fits;
             }
@@ -327,6 +356,7 @@ pub fn dm_envelope_fit(storage: &Storage, wallet: &str, env_bytes: &[u8]) -> DmS
 ///  * the registration requirement (`REGISTRATION_REQUIRED_REASON`; this
 ///    node's `USERS` rows may lag the chain);
 ///  * a full key scope (`key_scope_full` / "scope is full");
+///  * a post-quantum refusal (l2-node 0.156.0, `is_pq_neutral_refusal`);
 ///  * a reaction whose target DM is not stored ("target message not
 ///    found");
 ///  * an envelope authored by a device (`ogd1…`) this node cannot resolve
@@ -347,6 +377,7 @@ pub fn is_neutral_dm_sync_refusal(storage: &Storage, env_bytes: &[u8], reason: &
         || reason.contains("key_scope_full")
         || reason.contains("scope is full")
         || reason.contains("target message not found")
+        || crate::messages::router::is_pq_neutral_refusal(reason)
     {
         return true;
     }
@@ -472,7 +503,7 @@ pub struct DmSyncRequest {
     /// Requester protocol revision (l2-node 0.153.0): `0` (absent) = a
     /// 0.152-or-older requester, served exactly the 0.152 page shape (its
     /// type allow-list and page-size guard predate the revision-1 types);
-    /// [`DM_SYNC_REVISION`] = 0.153+. Not part of the signed auth string
+    /// `1` = 0.153–0.155, `2` = 0.156+ ([`DM_SYNC_REVISION`]). Not part of the signed auth string
     /// (the transport is authenticated; like `ReconcileRequest::revision`).
     /// Additive, `#[serde(default)]`; an older responder ignores it.
     #[serde(default)]
@@ -491,6 +522,20 @@ pub struct DmSyncResponse {
     /// the requester should NOT retry without a fresh, correctly-bound token).
     #[serde(default)]
     pub auth_failed: bool,
+    /// The revision this page was served with (l2-node 0.156.0):
+    /// `min(request.revision, DM_SYNC_REVISION)`. Absent / `0` from an older
+    /// responder means revision ≤ 1 — it never sends 0x3A or a head cursor.
+    /// Additive, `#[serde(default)]`; older requesters ignore it.
+    #[serde(default)]
+    pub revision: u8,
+    /// Revision 2 (l2-node 0.156.0): this responder holds a current
+    /// `key_vault_v2` row for the wallet but did not serve its envelope (the
+    /// signing device is revoked or no longer maps to the wallet, or the
+    /// original is missing). The requester then never reports the head as
+    /// complete: the vault exists, it just did not land. Additive,
+    /// `#[serde(default)]`.
+    #[serde(default)]
+    pub head_withheld: bool,
 }
 
 /// Cursor over a wallet's DMs. Conversations are paged in STABLE ascending
@@ -505,6 +550,131 @@ pub struct DmCursor {
     pub after_timestamp: u64,
     /// msg_id of the last served message (tiebreak within an identical timestamp).
     pub after_msg_id: [u8; 32],
+    /// Revision 2 (l2-node 0.156.0): the next head unit while the head is
+    /// incomplete; the DM position is then all-zero (resumes at the first
+    /// conversation). Absent once the head is done. Additive,
+    /// `#[serde(default)]`.
+    #[serde(default)]
+    pub head: Option<DmHeadCursor>,
+}
+
+/// Position in the revision-2 head (l2-node 0.156.0, protocol §8.5.5a).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DmHeadCursor {
+    /// The next unit: [`HEAD_STAGE_VAULT_V2`], [`HEAD_STAGE_VAULT`],
+    /// [`HEAD_STAGE_SETTINGS`] or [`HEAD_STAGE_KEYS`].
+    pub stage: u8,
+}
+
+/// Head unit 0: the `KeyVaultSyncV2` (0x3A) and its delegation.
+pub const HEAD_STAGE_VAULT_V2: u8 = 0;
+/// Head unit 1: the `KeyVaultSync` (0x38) and its delegation.
+pub const HEAD_STAGE_VAULT: u8 = 1;
+/// Head unit 2: the `SettingsSync` (0x33) and its delegation.
+pub const HEAD_STAGE_SETTINGS: u8 = 2;
+/// Head unit 3: every selected DM-scope key envelope, as one unit.
+pub const HEAD_STAGE_KEYS: u8 = 3;
+
+impl DmCursor {
+    /// The cursor of a head page that stopped before unit `stage`.
+    pub fn head_at(stage: u8) -> Self {
+        DmCursor {
+            conversation_id: [0; 32],
+            after_timestamp: 0,
+            after_msg_id: [0; 32],
+            head: Some(DmHeadCursor { stage }),
+        }
+    }
+}
+
+/// Where the requester stands in the revision-2 head when it sends a page
+/// request (l2-node 0.156.0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeadAsk {
+    /// The session's first request (no cursor; counts as stage 0, which
+    /// its page always serves).
+    First,
+    /// A request carrying a head cursor for this stage.
+    Stage(u8),
+    /// The head is decided; the request carries a DM cursor only.
+    Done,
+}
+
+/// What one response says about the head (l2-node 0.156.0,
+/// [`head_step`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeadStep {
+    /// The head is incomplete; the next request asks for this stage.
+    Next(u8),
+    /// Head complete, served by a revision-2 responder.
+    Complete,
+    /// Head complete, but served by a revision ≤ 1 responder: only the v1
+    /// records are backfilled (it never sends 0x3A).
+    V1Only,
+    /// The head was decided before this page.
+    AlreadyDone,
+    /// The head cursor does not strictly advance, comes from a responder
+    /// that did not serve revision 2, names an unknown stage, or follows a
+    /// cursor without one: the page is unproductive and the session ends
+    /// with the head incomplete.
+    Invalid,
+}
+
+/// The requester's check of a response's head cursor (protocol §8.5.5a
+/// "Requester checks on the head cursor" and "Completion signal"). The head
+/// is complete when the response has `has_more = false` or a `next_cursor`
+/// without `head`; a `head` is accepted only if its stage is strictly higher
+/// than the one `asked` for (the first request counts as stage 0, which its
+/// page always serves). Whether a complete head may be REPORTED complete is
+/// the requester's further decision (`network::NetworkService`: applied
+/// vault v2, nothing withheld, every fan-out peer confirming).
+pub fn head_step(asked: HeadAsk, response: &DmSyncResponse) -> HeadStep {
+    // A responder that sent a head cursor and now answers revision ≤ 1 has
+    // switched revision mid-session (spec compliance r3 N3).
+    if matches!(asked, HeadAsk::Stage(_)) && response.revision < DM_SYNC_REVISION_2 {
+        return HeadStep::Invalid;
+    }
+    let next = response.next_cursor.as_ref().and_then(|c| c.head).filter(|_| response.has_more);
+    match (asked, next) {
+        (HeadAsk::Done, None) => HeadStep::AlreadyDone,
+        (HeadAsk::Done, Some(_)) => HeadStep::Invalid,
+        // `has_more` without a cursor is a broken page, not a completion
+        // (code audit N4).
+        (_, None) if response.has_more && response.next_cursor.is_none() => HeadStep::Invalid,
+        (asked, Some(h)) => {
+            // The first page always serves unit 0 (the first unit on a
+            // page is always admitted), so its cursor names stage ≥ 1
+            // (security audit N1).
+            let advances = match asked {
+                HeadAsk::Stage(s) => h.stage > s,
+                HeadAsk::First => h.stage > HEAD_STAGE_VAULT_V2,
+                HeadAsk::Done => false,
+            };
+            if response.revision >= DM_SYNC_REVISION_2 && advances && h.stage <= HEAD_STAGE_KEYS {
+                HeadStep::Next(h.stage)
+            } else {
+                HeadStep::Invalid
+            }
+        }
+        (_, None) if response.revision >= DM_SYNC_REVISION_2 => HeadStep::Complete,
+        (_, None) => HeadStep::V1Only,
+    }
+}
+
+/// `true` when an identify agent version is `ogmara-node/0.156.0` or newer
+/// (l2-node 0.156.0): such a peer answers dm-sync revision 2. Self-reported,
+/// so it only orders fan-out peers and decides whether a "v1 backfilled"
+/// session is re-run; it never grants anything.
+pub fn agent_speaks_revision_2(agent: &str) -> bool {
+    let Some(version) = agent.strip_prefix("ogmara-node/") else {
+        return false;
+    };
+    let core = version.split(['-', '+']).next().unwrap_or("");
+    let mut parts = core.split('.').map(|p| p.parse::<u64>().ok());
+    match (parts.next().flatten(), parts.next().flatten()) {
+        (Some(major), Some(minor)) => (major, minor) >= (0, 156),
+        _ => false,
+    }
 }
 
 /// A `server_capped` response carrying nothing — sent when rate-limited.
@@ -515,6 +685,8 @@ pub fn capped_response() -> DmSyncResponse {
         next_cursor: None,
         server_capped: true,
         auth_failed: false,
+        revision: 0,
+        head_withheld: false,
     }
 }
 
@@ -527,6 +699,8 @@ pub fn auth_failed_response() -> DmSyncResponse {
         next_cursor: None,
         server_capped: false,
         auth_failed: true,
+        revision: 0,
+        head_withheld: false,
     }
 }
 
@@ -636,13 +810,22 @@ pub fn verify_request_auth(
 /// work)`. A DM erased by a GDPR `DeletionRequest` (decision D4) is never
 /// re-served, nor is an edit/delete of one; the request rides along.
 ///
-/// Revision 1 (l2-node 0.153.0, G4; `request.revision ≥ DM_SYNC_REVISION`):
+/// Revision 1 (l2-node 0.153.0, G4; `request.revision == 1`):
 /// the first page (no cursor) starts with the wallet's vault, settings and
-/// DM key envelopes ([`dm_sync_head_envelopes`]) — served even when the
-/// wallet has no conversation — and the last page ends with its DM
-/// reactions ([`dm_reaction_envelopes`]). `max_envelopes` bounds the
-/// PRIMARY rows only, as before. The vault / settings wire bytes add
+/// DM key envelopes ([`dm_sync_head_envelopes`], hybrid wraps withheld) —
+/// served even when the wallet has no conversation — and the last page ends
+/// with its DM reactions ([`dm_reaction_envelopes`]). `max_envelopes` bounds
+/// the PRIMARY rows only, as before. The vault / settings wire bytes add
 /// `bytes / BLOB_WIRE_BYTES_PER_BUDGET_UNIT` to `work`.
+///
+/// Revision 2 (l2-node 0.156.0; `request.revision >= 2`): the head is the
+/// four units of [`head_unit`], served from the request's head position (no
+/// cursor = unit 0; a cursor with `head` = that unit; a cursor without it =
+/// head done) in order until one does not fit the page budget. That unit and
+/// every later one are DEFERRED: the page ends there with `has_more` and a
+/// [`DmCursor::head_at`] cursor, carrying no DMs. The first unit on a page
+/// is always admitted, so every head page makes progress. The page that
+/// serves the last unit continues with the DMs from the first conversation.
 pub fn build_response(
     storage: &Storage,
     wallet: &str,
@@ -651,7 +834,9 @@ pub fn build_response(
     now_ms: u64,
     window_max_age_secs: u64,
 ) -> (DmSyncResponse, bool, u64) {
-    let v1 = request.revision >= DM_SYNC_REVISION;
+    let revision = request.revision.min(DM_SYNC_REVISION);
+    let v1 = revision >= DM_SYNC_REVISION_1;
+    let v2 = revision >= DM_SYNC_REVISION_2;
 
     // Honour the tighter of the requester's ask and our own retention window.
     let effective_age = request.max_age_secs.min(window_max_age_secs);
@@ -676,7 +861,11 @@ pub fn build_response(
         MAX_CONVERSATIONS.saturating_add(1),
     ) {
         Ok(r) => r,
-        Err(_) => return (empty_response(Vec::new()), true, 1),
+        // A storage error must never look like a clean "nothing here"
+        // answer, which a revision-2 requester counts as a confirmation that
+        // the wallet has no vault v2 (spec compliance W1): answer capped
+        // (transient, never confirms).
+        Err(_) => return (capped_response(), true, 1),
     };
     let mut work: u64 = 1 + conv_rows.len() as u64;
     // Revision 1: the same conversations in RECENCY order (key order —
@@ -715,9 +904,37 @@ pub fn build_response(
     let mut envelopes: Vec<Vec<u8>> = Vec::new();
     // Wire bytes of the page so far, and whether they filled it (W5).
     let mut bytes: usize = 0;
+    // Revision 2: the wallet's vault v2 exists here but was not served.
+    let mut head_withheld = false;
 
-    // Revision 1, first page: vault + settings + DM key envelopes.
-    if v1 && request.cursor.is_none() {
+    if v2 {
+        // Revision 2: the head from the request's position (no cursor =
+        // the first unit; a cursor without `head` = the head is done).
+        let from = match request.cursor.as_ref() {
+            None => Some(HEAD_STAGE_VAULT_V2),
+            Some(c) => c.head.map(|h| h.stage),
+        };
+        if let Some(from) = from {
+            let head = serve_head_v2(storage, wallet, &conv_heads, from, &mut envelopes, &mut bytes);
+            work += head.work;
+            head_withheld = head.withheld;
+            if let Some(stage) = head.deferred {
+                // Implementation note (1), L2 spec "Revision 2": returned
+                // before the no-conversation early return below.
+                let resp = DmSyncResponse {
+                    envelopes,
+                    has_more: true,
+                    next_cursor: Some(DmCursor::head_at(stage)),
+                    server_capped: false,
+                    auth_failed: false,
+                    revision,
+                    head_withheld,
+                };
+                return (resp, scanned_all, work);
+            }
+        }
+    } else if v1 && request.cursor.is_none() {
+        // Revision 1, first page: vault + settings + DM key envelopes.
         let head = dm_sync_head_envelopes(storage, wallet, &conv_heads);
         work += head.work;
         work += (head.blob_wire_bytes / BLOB_WIRE_BYTES_PER_BUDGET_UNIT) as u64;
@@ -732,12 +949,16 @@ pub fn build_response(
     }
 
     if conv_ids.is_empty() {
-        return (empty_response(envelopes), scanned_all, work);
+        let mut resp = empty_response(envelopes, revision);
+        resp.head_withheld = head_withheld;
+        return (resp, scanned_all, work);
     }
 
     // 2. Resume point: the cursor's conversation (or its insertion slot if that
-    //    conversation has since vanished), else the first conversation.
-    let (start_idx, resume_cursor) = match request.cursor.as_ref() {
+    //    conversation has since vanished), else the first conversation. A
+    //    head cursor carries no DM position: the DMs start at the first
+    //    conversation, as on a fresh session.
+    let (start_idx, resume_cursor) = match request.cursor.as_ref().filter(|c| c.head.is_none()) {
         Some(c) => match conv_ids.binary_search(&c.conversation_id) {
             Ok(i) => (i, Some(c.clone())),
             Err(i) => (i, None),
@@ -750,8 +971,11 @@ pub fn build_response(
     let mut byte_full = false;
     // PRIMARY (`DM_MESSAGES`) rows served on this page — what
     // `max_envelopes` bounds and what guarantees progress: at least one is
-    // always served whatever the head extras took (they stay far below the
-    // byte budget), so `has_more` never comes without a cursor.
+    // always served whatever the head took, so `has_more` never comes
+    // without a cursor. On the page that finishes a revision-2 head the
+    // head may use almost the whole 8 MiB, so that one DM can take the page
+    // past `MAX_RESPONSE_ENVELOPE_BYTES` by at most one DM (≤ 10 KB) — far
+    // inside the 10 MiB codec limit.
     let mut primaries: usize = 0;
 
     for (ci, cid) in conv_ids.iter().enumerate().skip(start_idx) {
@@ -814,6 +1038,7 @@ pub fn build_response(
                 conversation_id: *cid,
                 after_timestamp: ts,
                 after_msg_id: msg_id,
+                head: None,
             });
             if let Some(r) = raw {
                 bytes = bytes.saturating_add(envelope_wire_cost(&r));
@@ -861,6 +1086,8 @@ pub fn build_response(
             next_cursor,
             server_capped: false,
             auth_failed: false,
+            revision,
+            head_withheld,
         },
         scanned_all,
         work,
@@ -868,25 +1095,108 @@ pub fn build_response(
 }
 
 /// A final (`has_more = false`) response carrying `envelopes`.
-fn empty_response(envelopes: Vec<Vec<u8>>) -> DmSyncResponse {
+fn empty_response(envelopes: Vec<Vec<u8>>, revision: u8) -> DmSyncResponse {
     DmSyncResponse {
         envelopes,
         has_more: false,
         next_cursor: None,
         server_capped: false,
         auth_failed: false,
+        revision,
+        head_withheld: false,
     }
 }
 
-/// The revision-1 first-page extras ([`dm_sync_head_envelopes`]).
+/// What [`serve_head_v2`] did on one page.
+struct HeadPage {
+    /// Storage work, including blob bytes (served or deferred).
+    work: u64,
+    /// The first unit that did not fit, if any.
+    deferred: Option<u8>,
+    /// The vault v2 unit was due on this page but withheld
+    /// ([`DmSyncResponse::head_withheld`]).
+    withheld: bool,
+}
+
+/// Serve the revision-2 head units `from..=HEAD_STAGE_KEYS` onto a page
+/// (l2-node 0.156.0, protocol §8.5.5a), appending to `envelopes` / `bytes`.
+/// Each unit is charged its envelopes' `envelope_wire_cost`; the first unit
+/// that does not fit `MAX_RESPONSE_ENVELOPE_BYTES` is returned as DEFERRED
+/// (it and every later unit go to the next page — never skipped, split or
+/// reordered), except that the first unit on the page is always admitted,
+/// so a head page always makes progress. Empty units are passed over. A
+/// unit is recomputed from storage whenever it is served, so a record
+/// replaced meanwhile is served in its newer form. Vault / settings bytes
+/// add one work unit per [`BLOB_WIRE_BYTES_PER_BUDGET_UNIT`] whether the
+/// unit is served or deferred: both read it (code audit N1).
+fn serve_head_v2(
+    storage: &Storage,
+    wallet: &str,
+    convs: &[([u8; 32], Option<String>)],
+    from: u8,
+    envelopes: &mut Vec<Vec<u8>>,
+    bytes: &mut usize,
+) -> HeadPage {
+    let mut page = HeadPage { work: 0, deferred: None, withheld: false };
+    for stage in from..=HEAD_STAGE_KEYS {
+        let unit = head_unit(storage, wallet, convs, stage);
+        page.work += unit.work + (unit.blob_wire_bytes / BLOB_WIRE_BYTES_PER_BUDGET_UNIT) as u64;
+        if stage == HEAD_STAGE_VAULT_V2 {
+            page.withheld = unit.withheld;
+        }
+        if unit.envelopes.is_empty() {
+            continue;
+        }
+        let cost = unit.envelopes.iter().fold(0usize, |acc, e| acc.saturating_add(envelope_wire_cost(e)));
+        if !envelopes.is_empty() && bytes.saturating_add(cost) > MAX_RESPONSE_ENVELOPE_BYTES {
+            page.deferred = Some(stage);
+            return page;
+        }
+        *bytes = bytes.saturating_add(cost);
+        envelopes.extend(unit.envelopes);
+    }
+    page
+}
+
+/// One revision-2 head unit (l2-node 0.156.0): `stage` 0–2 is the current
+/// 0x3A / 0x38 / 0x33 record with its signing device's delegation (one
+/// unit, never split), 3 is every selected DM key envelope, hybrid wraps
+/// included. Any other stage is empty.
+pub(crate) fn head_unit(storage: &Storage, wallet: &str, convs: &[([u8; 32], Option<String>)], stage: u8) -> DmSyncHead {
+    use crate::messages::types::MessageType;
+    let record = |origin, want| synced_record_unit(storage, wallet, origin, want, &mut Vec::new());
+    match stage {
+        HEAD_STAGE_VAULT_V2 => record(storage.get_key_vault_v2_origin(wallet), MessageType::KeyVaultSyncV2),
+        HEAD_STAGE_VAULT => record(storage.get_key_vault_origin(wallet), MessageType::KeyVaultSync),
+        HEAD_STAGE_SETTINGS => record(storage.get_settings_origin(wallet), MessageType::SettingsSync),
+        HEAD_STAGE_KEYS => dm_key_unit(storage, wallet, convs, false),
+        _ => DmSyncHead::default(),
+    }
+}
+
+/// Head envelopes and what reading them cost ([`dm_sync_head_envelopes`],
+/// [`head_unit`]).
+#[derive(Default)]
 pub(crate) struct DmSyncHead {
     /// Delegations, vault, settings, then key envelopes — in priority
-    /// order (an item that does not fit the byte budget is skipped).
+    /// order.
     pub envelopes: Vec<Vec<u8>>,
     /// Storage work (seeks + rows examined).
     pub work: u64,
     /// Wire bytes of the vault + settings envelopes.
     pub blob_wire_bytes: usize,
+    /// A synced record exists here (recorded origin) but was not served
+    /// ([`synced_record_unit`]).
+    pub withheld: bool,
+}
+
+impl DmSyncHead {
+    fn append(&mut self, other: DmSyncHead) {
+        self.envelopes.extend(other.envelopes);
+        self.work += other.work;
+        self.blob_wire_bytes = self.blob_wire_bytes.saturating_add(other.blob_wire_bytes);
+        self.withheld |= other.withheld;
+    }
 }
 
 /// The wallet's `DeviceDelegation` envelope for `device` (newest first
@@ -932,83 +1242,131 @@ fn device_delegation_envelope(storage: &Storage, wallet: &str, device: &str) -> 
 /// The wallet's own revision-1 first-page envelopes (l2-node 0.153.0, G4),
 /// all re-served as the ORIGINAL signed envelopes from `MESSAGES`:
 ///  1. the `KeyVaultSync` and 2. the `SettingsSync` that produced the
-///     wallet's CURRENT `key_vault` / `settings_sync` rows (their recorded
-///     origin, `Storage::get_key_vault_origin` / `get_settings_origin`; a
-///     row with no recorded origin — written before 0.153.0 and not yet
-///     reached by the `DM_SYNC_V11_INDEXED` migration — or a tombstone is
-///     not served). When a delegated DEVICE signed it (round-1 audit W2),
-///     the device's `DeviceDelegation` is served right before it, so a
-///     fresh node can verify and attribute it in the same page; a copy
-///     signed by a device that is revoked, or no longer maps to the wallet,
-///     is not served at all;
+///     wallet's CURRENT `key_vault` / `settings_sync` rows
+///     ([`synced_record_unit`]), a delegation served once for both;
 ///  3. the DM-scope `ChannelKeyEnvelope`s wrapped FOR the wallet in its
-///     conversations (key layout `key_scope ‖ target ‖ 0xFF ‖ author ‖ 0xFF
-///     ‖ device ‖ epoch`). Per conversation (most recently active first)
-///     the scan is per AUTHOR (round-1 audit W4): the wallet's own wraps
-///     first, then the counterpart's, each ≤ [`DM_KEYS_PER_AUTHOR`];
-///     within an author, devices are visited one seek each (≤
-///     [`DM_KEY_DEVICES_PER_AUTHOR`]) taking each device's newest ≤
-///     [`DM_KEYS_PER_DEVICE`] epochs; ≤ [`DM_KEY_ENVELOPE_CAP`] in total.
-///     Each record's stored `msg_id` locates the original (rows without
-///     one are skipped).
+///     conversations ([`dm_key_unit`]), hybrid wraps WITHHELD (l2-node
+///     0.156.0: a 0.153–0.155 requester treats them as Invalid).
 ///
-/// Every served envelope is checked to decode as its expected type.
+/// Revision 1 never carries the vault v2 (0x3A).
 pub(crate) fn dm_sync_head_envelopes(
     storage: &Storage,
     wallet: &str,
     convs: &[([u8; 32], Option<String>)],
 ) -> DmSyncHead {
+    use crate::messages::types::MessageType;
+    let mut delegated: Vec<String> = Vec::new();
+    let mut head = synced_record_unit(
+        storage,
+        wallet,
+        storage.get_key_vault_origin(wallet),
+        MessageType::KeyVaultSync,
+        &mut delegated,
+    );
+    head.append(synced_record_unit(
+        storage,
+        wallet,
+        storage.get_settings_origin(wallet),
+        MessageType::SettingsSync,
+        &mut delegated,
+    ));
+    head.append(dm_key_unit(storage, wallet, convs, true));
+    head
+}
+
+/// The envelope that produced one of the wallet's synced records (0x3A /
+/// 0x38 / 0x33), from its recorded origin (`Storage::get_*_origin`; a row
+/// with no recorded origin — written before 0.153.0 and not yet reached by
+/// the `DM_SYNC_V11_INDEXED` migration — or a tombstone is not served).
+/// When a delegated DEVICE signed it (round-1 audit W2), the device's
+/// `DeviceDelegation` comes right before it, unless the device is already
+/// in `delegated` (revision 1 serves it once per page), so a fresh node can
+/// verify and attribute it; a copy signed by a device that is revoked, or
+/// no longer maps to the wallet, is not served at all.
+fn synced_record_unit(
+    storage: &Storage,
+    wallet: &str,
+    origin: anyhow::Result<Option<crate::storage::rocks::SyncedOrigin>>,
+    want: crate::messages::types::MessageType,
+    delegated: &mut Vec<String>,
+) -> DmSyncHead {
+    use crate::messages::envelope::Envelope;
+    let mut unit = DmSyncHead { work: 1, ..DmSyncHead::default() };
+    let o = match origin {
+        Ok(Some(o)) => o,
+        Ok(None) => return unit,
+        // Unreadable: the record may exist, so it counts as withheld.
+        Err(_) => {
+            unit.withheld = true;
+            return unit;
+        }
+    };
+    unit.work += 1;
+    // From here on the wallet HAS a current record: every early return
+    // below withholds it.
+    unit.withheld = true;
+    let Some((raw, env)) = storage
+        .get_cf(schema::cf::MESSAGES, &o.msg_id)
+        .ok()
+        .flatten()
+        .and_then(|raw| rmp_serde::from_slice::<Envelope>(&raw).ok().map(|env| (raw, env)))
+        .filter(|(_, env)| env.msg_type == want)
+    else {
+        return unit;
+    };
+    if env.author != wallet {
+        // Device-signed: only while the device is unrevoked and still
+        // maps to this wallet; its delegation goes first.
+        unit.work += 2;
+        // Revoked = signed at or before the device's revocation
+        // tombstone (the router's delegation rule); a vault signed
+        // after a later re-delegation is served (round-2 audit N1).
+        // Global or scoped to this wallet (round-3 audit B1).
+        let revoked = match storage.get_device_revoked_at_for(&env.author, wallet) {
+            Ok(Some(revoked_at)) => env.timestamp <= revoked_at,
+            Ok(None) => false,
+            Err(_) => true,
+        };
+        let mapped = matches!(storage.resolve_wallet(&env.author), Ok(Some(ref w)) if w == wallet);
+        if revoked || !mapped {
+            return unit;
+        }
+        if !delegated.contains(&env.author) {
+            let (deleg, w) = device_delegation_envelope(storage, wallet, &env.author);
+            unit.work += w;
+            if let Some(d) = deleg {
+                unit.envelopes.push(d);
+            }
+            delegated.push(env.author.clone());
+        }
+    }
+    unit.blob_wire_bytes = envelope_wire_cost(&raw);
+    unit.envelopes.push(raw);
+    unit.withheld = false;
+    unit
+}
+
+/// The DM-scope `ChannelKeyEnvelope`s wrapped FOR the wallet in its
+/// conversations (key layout `key_scope ‖ target ‖ 0xFF ‖ author ‖ 0xFF ‖
+/// device ‖ epoch`), re-served from `MESSAGES` by each record's stored
+/// `msg_id` (rows without one are skipped). Per conversation (most recently
+/// active first) the scan is per AUTHOR (round-1 audit W4): the wallet's
+/// own wraps first, then the counterpart's, each ≤ [`DM_KEYS_PER_AUTHOR`];
+/// within an author, devices are visited newest key first (≤
+/// [`DM_KEY_DEVICES_PER_AUTHOR`]) taking each device's newest ≤
+/// [`DM_KEYS_PER_DEVICE`] epochs; ≤ [`DM_KEY_ENVELOPE_CAP`] in total.
+///
+/// `withhold_hybrid` (revision 1, l2-node 0.156.0): a record carrying
+/// `wrap_alg` is skipped and does NOT count toward the serve caps, so an
+/// older requester still gets its full share of classic wraps; every row
+/// examined (served or withheld) counts toward [`DM_KEY_SCAN_CAP`] and
+/// [`DM_KEY_SCAN_PER_AUTHOR`] and is charged as work.
+fn dm_key_unit(storage: &Storage, wallet: &str, convs: &[([u8; 32], Option<String>)], withhold_hybrid: bool) -> DmSyncHead {
     use crate::messages::envelope::Envelope;
     use crate::messages::types::MessageType;
-    let mut head = DmSyncHead { envelopes: Vec::new(), work: 0, blob_wire_bytes: 0 };
-    let original = |msg_id: &[u8; 32], want: MessageType| -> Option<(Vec<u8>, Envelope)> {
-        let raw = storage.get_cf(schema::cf::MESSAGES, msg_id).ok().flatten()?;
-        let env = rmp_serde::from_slice::<Envelope>(&raw).ok()?;
-        (env.msg_type == want).then_some((raw, env))
-    };
-    let mut delegated: Vec<String> = Vec::new();
-    for (origin, want) in [
-        (storage.get_key_vault_origin(wallet), MessageType::KeyVaultSync),
-        (storage.get_settings_origin(wallet), MessageType::SettingsSync),
-    ] {
-        head.work += 1;
-        let Ok(Some(o)) = origin else {
-            continue;
-        };
-        head.work += 1;
-        let Some((raw, env)) = original(&o.msg_id, want) else {
-            continue;
-        };
-        if env.author != wallet {
-            // Device-signed: only while the device is unrevoked and still
-            // maps to this wallet; its delegation goes first.
-            head.work += 2;
-            // Revoked = signed at or before the device's revocation
-            // tombstone (the router's delegation rule); a vault signed
-            // after a later re-delegation is served (round-2 audit N1).
-            // Global or scoped to this wallet (round-3 audit B1).
-            let revoked = match storage.get_device_revoked_at_for(&env.author, wallet) {
-                Ok(Some(revoked_at)) => env.timestamp <= revoked_at,
-                Ok(None) => false,
-                Err(_) => true,
-            };
-            let mapped = matches!(storage.resolve_wallet(&env.author), Ok(Some(ref w)) if w == wallet);
-            if revoked || !mapped {
-                continue;
-            }
-            if !delegated.contains(&env.author) {
-                let (deleg, w) = device_delegation_envelope(storage, wallet, &env.author);
-                head.work += w;
-                if let Some(d) = deleg {
-                    head.envelopes.push(d);
-                }
-                delegated.push(env.author.clone());
-            }
-        }
-        head.blob_wire_bytes = head.blob_wire_bytes.saturating_add(envelope_wire_cost(&raw));
-        head.envelopes.push(raw);
-    }
+    let mut unit = DmSyncHead::default();
     let mut keys = 0usize;
+    let mut examined = 0usize;
     'convs: for (cid, peer) in convs {
         let authors: Vec<&str> = std::iter::once(wallet).chain(peer.as_deref()).collect();
         for author in authors {
@@ -1020,66 +1378,107 @@ pub(crate) fn dm_sync_head_envelopes(
             ap.extend_from_slice(author.as_bytes());
             ap.push(0xFF);
             // Sorts after every key under `ap` (device id 64 + epoch 8).
-            let mut start = ap.clone();
-            start.extend_from_slice(&[0xFF; 80]);
+            let mut device_upper = ap.clone();
+            device_upper.extend_from_slice(&[0xFF; 80]);
             let mut author_taken = 0usize;
+            let mut author_examined = 0usize;
             for _ in 0..DM_KEY_DEVICES_PER_AUTHOR {
-                if keys >= DM_KEY_ENVELOPE_CAP {
-                    break 'convs;
-                }
-                if author_taken >= DM_KEYS_PER_AUTHOR {
-                    break;
-                }
-                let limit = DM_KEYS_PER_DEVICE
-                    .min(DM_KEYS_PER_AUTHOR - author_taken)
-                    .min(DM_KEY_ENVELOPE_CAP - keys);
-                let rows = match storage.reverse_iter_cf(schema::cf::CHANNEL_KEYS, &start, &ap, limit) {
-                    Ok(r) => r,
-                    Err(_) => break,
-                };
-                head.work += 1 + rows.len() as u64;
-                let Some(device) = rows
-                    .first()
-                    .filter(|(k, _)| k.len() >= ap.len() + 8)
-                    .map(|(k, _)| k[ap.len()..k.len() - 8].to_vec())
-                else {
-                    break;
-                };
-                for (key, value) in &rows {
-                    if key.len() < ap.len() + 8 || key[ap.len()..key.len() - 8] != device[..] {
-                        break; // the next (lower) device: visited by its own seek
+                let mut device: Option<Vec<u8>> = None;
+                let mut device_taken = 0usize;
+                // The device's rows strictly below this key (`None` = from
+                // `device_upper`, inclusive: no key equals it).
+                let mut after: Option<Vec<u8>> = None;
+                loop {
+                    if keys >= DM_KEY_ENVELOPE_CAP || examined >= DM_KEY_SCAN_CAP {
+                        break 'convs;
                     }
-                    let Ok(rec) = serde_json::from_slice::<serde_json::Value>(value) else {
-                        continue;
+                    let limit = (DM_KEYS_PER_DEVICE - device_taken)
+                        .min(DM_KEYS_PER_AUTHOR - author_taken)
+                        .min(DM_KEY_ENVELOPE_CAP - keys)
+                        .min(DM_KEY_SCAN_PER_AUTHOR - author_examined)
+                        .min(DM_KEY_SCAN_CAP - examined);
+                    if limit == 0 {
+                        break;
+                    }
+                    let rows = match after.as_deref() {
+                        None => storage.reverse_iter_cf(schema::cf::CHANNEL_KEYS, &device_upper, &ap, limit),
+                        Some(k) => storage.reverse_iter_cf_before(schema::cf::CHANNEL_KEYS, k, &ap, limit),
                     };
-                    if rec.get("scope_kind").and_then(|v| v.as_u64())
-                        != Some(u64::from(crate::messages::types::key_scope_kind::DM))
-                    {
-                        continue;
-                    }
-                    let Some(msg_id) = rec
-                        .get("msg_id")
-                        .and_then(|v| v.as_str())
-                        .and_then(|h| hex::decode(h).ok())
-                        .and_then(|b| <[u8; 32]>::try_from(b).ok())
-                    else {
-                        continue;
+                    let Ok(rows) = rows else {
+                        break;
                     };
-                    head.work += 1;
-                    if let Some((raw, _)) = original(&msg_id, MessageType::ChannelKeyEnvelope) {
-                        head.envelopes.push(raw);
-                        keys += 1;
-                        author_taken += 1;
+                    unit.work += 1 + rows.len() as u64;
+                    let device_id = device.get_or_insert_with(|| {
+                        rows.first()
+                            .filter(|(k, _)| k.len() >= ap.len() + 8)
+                            .map(|(k, _)| k[ap.len()..k.len() - 8].to_vec())
+                            .unwrap_or_default()
+                    });
+                    if device_id.is_empty() {
+                        break;
                     }
+                    let mut reached_next_device = rows.len() < limit;
+                    for (key, value) in &rows {
+                        if key.len() < ap.len() + 8 || key[ap.len()..key.len() - 8] != device_id[..] {
+                            reached_next_device = true;
+                            break; // the next (lower) device: visited on its own
+                        }
+                        examined += 1;
+                        author_examined += 1;
+                        after = Some(key.clone());
+                        let Ok(rec) = serde_json::from_slice::<serde_json::Value>(value) else {
+                            continue;
+                        };
+                        if rec.get("scope_kind").and_then(|v| v.as_u64())
+                            != Some(u64::from(crate::messages::types::key_scope_kind::DM))
+                        {
+                            continue;
+                        }
+                        if withhold_hybrid && rec.get("wrap_alg").is_some() {
+                            continue;
+                        }
+                        let Some(msg_id) = rec
+                            .get("msg_id")
+                            .and_then(|v| v.as_str())
+                            .and_then(|h| hex::decode(h).ok())
+                            .and_then(|b| <[u8; 32]>::try_from(b).ok())
+                        else {
+                            continue;
+                        };
+                        unit.work += 1;
+                        let original = storage
+                            .get_cf(schema::cf::MESSAGES, &msg_id)
+                            .ok()
+                            .flatten()
+                            .filter(|raw| {
+                                rmp_serde::from_slice::<Envelope>(raw)
+                                    .is_ok_and(|e| e.msg_type == MessageType::ChannelKeyEnvelope)
+                            });
+                        if let Some(raw) = original {
+                            unit.envelopes.push(raw);
+                            keys += 1;
+                            author_taken += 1;
+                            device_taken += 1;
+                        }
+                    }
+                    if reached_next_device {
+                        break;
+                    }
+                }
+                let Some(device_id) = device.filter(|d| !d.is_empty()) else {
+                    break; // no further device of this author
+                };
+                if author_taken >= DM_KEYS_PER_AUTHOR || author_examined >= DM_KEY_SCAN_PER_AUTHOR {
+                    break;
                 }
                 // Continue strictly below this device: `ap ‖ device` sorts
                 // before all of its rows and after every lower device's.
-                start = ap.clone();
-                start.extend_from_slice(&device);
+                device_upper = ap.clone();
+                device_upper.extend_from_slice(&device_id);
             }
         }
     }
-    head
+    unit
 }
 
 /// The wallet's `DirectMessageReaction`s for the revision-1 last page
@@ -1588,6 +1987,8 @@ mod edit_delete_ride_along_tests {
             payload: rmp_serde::to_vec_named(&payload).unwrap(),
             signature: vec![],
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         storage
             .put_cf(schema::cf::DM_MESSAGES, &schema::encode_dm_msg_key(&conv, ts, &msg_id), &[])
@@ -1623,6 +2024,8 @@ mod edit_delete_ride_along_tests {
             payload: rmp_serde::to_vec_named(&payload).unwrap(),
             signature: vec![],
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         storage
             .put_cf(schema::cf::DM_EDIT_DELETE_MSGS, &schema::encode_dm_msg_key(&conv, ts, &msg_id), &[])
@@ -1727,6 +2130,8 @@ mod edit_delete_ride_along_tests {
             payload: rmp_serde::to_vec_named(&payload).unwrap(),
             signature: vec![],
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         storage.store_message(&req_id, &rmp_serde::to_vec_named(&env).unwrap()).unwrap();
         storage.put_verified_deletion_request(&erase, &req_id, wallet, base_ts + 3).unwrap();

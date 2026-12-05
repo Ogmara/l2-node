@@ -1779,6 +1779,8 @@ mod tests {
             wrapped: vec![3; 48],
             key_commitment: None,
             key_ts: None,
+            wrap_alg: None,
+            kem_ct: None,
         };
         let rec = serde_json::json!({
             "eph_pub": hex::encode(p.eph_pub), "nonce": hex::encode(p.nonce),
@@ -1797,6 +1799,8 @@ mod tests {
             payload: rmp_serde::to_vec_named(&p).unwrap(),
             signature: vec![0; 64],
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         // Forged copies (same wrap) sort FIRST: other author / other timestamp.
         for e in [env(0x01, "klv1attacker", T0), env(0x02, "klv1genuine", T0 + 1), env(0x09, "klv1genuine", T0)] {
@@ -1858,6 +1862,8 @@ mod tests {
             wrapped: vec![n; 48],
             key_commitment: None,
             key_ts: None,
+            wrap_alg: None,
+            kem_ct: None,
         };
         // Two legacy rows (epochs 1, 2) as the pre-0.143 apply arm wrote them,
         // plus their raw envelopes in MESSAGES, plus one unrelated message.
@@ -1880,6 +1886,8 @@ mod tests {
                 payload: rmp_serde::to_vec_named(&p).unwrap(),
                 signature: vec![0; 64],
                 relay_path: vec![],
+                sig_alg: None,
+                signer_pk: None,
             };
             s.store_message(&env.msg_id, &rmp_serde::to_vec_named(&env).unwrap()).unwrap();
         }

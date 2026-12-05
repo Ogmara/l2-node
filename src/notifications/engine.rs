@@ -1366,6 +1366,8 @@ mod tests {
             payload,
             signature: vec![0u8; 64],
             relay_path: Vec::new(),
+            sig_alg: None,
+            signer_pk: None,
         }
     }
 
@@ -1892,6 +1894,8 @@ mod join_announcement_tests {
             payload,
             signature: vec![0u8; 64],
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         }
     }
 

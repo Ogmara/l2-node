@@ -772,11 +772,10 @@ mod tests {
     fn verify_producer_signature_round_trip() {
         // Build a v0.36 manifest by hand with matching pubkey + signature,
         // confirm verify() accepts it.
-        use ed25519_dalek::{Signer, SigningKey};
-        use rand::rngs::OsRng;
+        use ed25519_dalek::Signer;
         use sha2::{Digest, Sha256};
 
-        let key = SigningKey::generate(&mut OsRng);
+        let key = crate::crypto::generate_keypair();
         let pubkey = key.verifying_key().to_bytes().to_vec();
         let node_id = {
             let hash = Sha256::digest(&pubkey);
@@ -797,10 +796,9 @@ mod tests {
 
     #[test]
     fn verify_producer_signature_catches_pubkey_node_id_mismatch() {
-        use ed25519_dalek::{Signer, SigningKey};
-        use rand::rngs::OsRng;
+        use ed25519_dalek::Signer;
 
-        let key = SigningKey::generate(&mut OsRng);
+        let key = crate::crypto::generate_keypair();
         let mut m = good_manifest();
         // Pubkey doesn't hash to producer_node_id="node1".
         m.producer_pubkey = key.verifying_key().to_bytes().to_vec();
@@ -814,11 +812,10 @@ mod tests {
 
     #[test]
     fn verify_producer_signature_catches_tampered_signature() {
-        use ed25519_dalek::{Signer, SigningKey};
-        use rand::rngs::OsRng;
+        use ed25519_dalek::Signer;
         use sha2::{Digest, Sha256};
 
-        let key = SigningKey::generate(&mut OsRng);
+        let key = crate::crypto::generate_keypair();
         let pubkey = key.verifying_key().to_bytes().to_vec();
         let node_id = {
             let hash = Sha256::digest(&pubkey);

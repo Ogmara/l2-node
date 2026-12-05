@@ -58,6 +58,9 @@ pub enum MessageType {
     DeviceEncBinding = 0x36,
     DeviceEncRevoke = 0x37,
     KeyVaultSync = 0x38,
+    /// Key vault v2 (l2-node 0.156.0, protocol §2.5.1): random vault root key
+    /// sealed in slots, so restore no longer needs a deterministic signature.
+    KeyVaultSyncV2 = 0x3A,
     // 0x39 = BotDescriptor — RESERVED, deliberately NOT a variant and NOT routed.
     // A bot's identity + command list ship inside ProfileUpdate (0x30) as
     // `ProfileUpdatePayload.bot`; see spec 01 §3.11 and `BotDescriptor` below.
@@ -134,6 +137,7 @@ impl MessageType {
             0x36 => Some(Self::DeviceEncBinding),
             0x37 => Some(Self::DeviceEncRevoke),
             0x38 => Some(Self::KeyVaultSync),
+            0x3A => Some(Self::KeyVaultSyncV2),
             0x40 => Some(Self::Report),
             0x41 => Some(Self::CounterVote),
             0x42 => Some(Self::ChannelMute),
@@ -859,7 +863,27 @@ pub struct DeviceEncBindingPayload {
     pub device_id: String,
     /// Device X25519 encryption public key — 32 bytes (hex-encoded).
     pub enc_pub: String,
+    /// Device KEM algorithm (l2-node 0.156.0+, protocol §2.4): 1 =
+    /// X-Wing-768. Present together with `kem_pub` or not at all; with them
+    /// the wallet signs the v2 claim
+    /// `ogmara-enc-bind-v2:{network}:{enc_pub}:{device_id}:{kem_alg}:{keccak256(kem_pub) hex}:{wallet}:{timestamp}`.
+    /// Appended LAST with `default` + `skip_serializing_if`, so the
+    /// positional (array) form of a v1 binding still decodes and a v1
+    /// binding re-encodes byte-identically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kem_alg: Option<u8>,
+    /// Device KEM public key, hex (1216 bytes = 2432 chars for X-Wing-768).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kem_pub: Option<String>,
 }
+
+/// `kem_alg` value of X-Wing-768 (ML-KEM-768 + X25519), protocol §8.1.
+pub const KEM_ALG_XWING768: u8 = 1;
+/// Decoded `kem_pub` length of X-Wing-768.
+pub const XWING768_PUB_LEN: usize = 1216;
+/// Largest decoded `kem_pub` of an UNKNOWN `kem_alg` that is refused as
+/// unsupported (`unsupported_kem_alg`) rather than as malformed (§8.1.6).
+pub const KEM_PUB_MAX_UNKNOWN_LEN: usize = 4096;
 
 /// Revoke a previously-bound device encryption key (protocol §2.4). Wallet-authored;
 /// `signature` is the wallet's Klever-message signature over the canonical string
@@ -913,6 +937,33 @@ pub struct KeyVaultSyncPayload {
     /// Client-asserted write time (ms epoch), cleartext — the LWW ordering key
     /// for the same-wallet blob arriving from two devices / via gossip relay.
     /// `0` (older client) means "fall back to the envelope timestamp".
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+/// Key vault v2 (l2-node 0.156.0, protocol §2.5.1, MessageType 0x3A).
+///
+/// The keyring is sealed under a random vault root key (VRK); `header` carries
+/// the VRK wrapped in up to 16 slots (signature, recovery code, …) as
+/// MessagePack. Both are **opaque to the node**: it checks sizes and
+/// `format_version` only and never parses `header`. Stored per wallet in the
+/// `key_vault_v2` CF with exactly the `key_vault` (0x38) rules — last-write-wins
+/// on `updated_at` bounded by the envelope timestamp plus the drift window,
+/// profile-topic gossip, dm-sync revision 2, never in snapshots or
+/// identity-sync. Field order is the wire order of the array form.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KeyVaultSyncV2Payload {
+    /// MessagePack `VaultV2Header` (slots), ≤ 64 KiB, carried verbatim.
+    pub header: Vec<u8>,
+    /// XChaCha20-Poly1305 nonce of the body (24 bytes).
+    pub nonce: [u8; 24],
+    /// XChaCha20-Poly1305 ciphertext of `msgpack(keyring)` under the body key.
+    pub encrypted_vault: Vec<u8>,
+    /// Vault format version, `>= 2`.
+    pub format_version: u8,
+    /// Client-asserted write time (ms epoch), the LWW key exactly as for
+    /// [`KeyVaultSyncPayload::updated_at`]; `0` falls back to the envelope
+    /// timestamp.
     #[serde(default)]
     pub updated_at: u64,
 }
@@ -1120,10 +1171,31 @@ pub struct ChannelKeyEnvelopePayload {
     pub key_commitment: Option<[u8; 32]>,
     /// Channel scope only: per-key constant ms timestamp chosen by the
     /// establisher (first half of the arbitration rank). `0 < key_ts <=
-    /// envelope.timestamp`. Ignored for DM scope.
+    /// envelope.timestamp`. DM scope (l2-node 0.156.0): optional, same
+    /// bound, never arbitrated; required on a hybrid (`wrap_alg`) DM wrap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_ts: Option<u64>,
+    /// Hybrid wrap v2 (l2-node 0.156.0+, protocol §8.1 / §8.1.6): 1 =
+    /// X-Wing (ML-KEM-768 + X25519). Both scopes. Present together with
+    /// `kem_ct` or not at all; with it `eph_pub` is 32 × 0x00 and the AEAD
+    /// key comes from the X-Wing shared secret. Appended after `key_ts`
+    /// with the same attributes (a payload carrying a field after an absent
+    /// optional must be map-encoded; the node never re-encodes a payload).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrap_alg: Option<u8>,
+    /// X-Wing ciphertext (1120 bytes for `wrap_alg == 1`), opaque to the
+    /// node; decoded exactly like `wrapped`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kem_ct: Option<Vec<u8>>,
 }
+
+/// `wrap_alg` of X-Wing (ML-KEM-768 + X25519), protocol §8.1.
+pub const WRAP_ALG_XWING: u8 = 1;
+/// X-Wing ciphertext length (`ct_M || ct_X`).
+pub const XWING_CT_LEN: usize = 1120;
+/// Largest `kem_ct` of an UNKNOWN `wrap_alg` refused as unsupported rather
+/// than as malformed (§8.1.6).
+pub const KEM_CT_MAX_UNKNOWN_LEN: usize = 4096;
 
 // Audit final pre-mainnet W8: this used to be a "Content Request/Response
 // (spec 5.5.2)" block (`ContentRequestType`/`ContentRequest`/
@@ -1235,6 +1307,7 @@ pub fn deserialize_payload(
         MessageType::DeviceEncBinding => Ok(DeserializedPayload::DeviceEncBinding(rmp_serde::from_slice(payload_bytes)?)),
         MessageType::DeviceEncRevoke => Ok(DeserializedPayload::DeviceEncRevoke(rmp_serde::from_slice(payload_bytes)?)),
         MessageType::KeyVaultSync => Ok(DeserializedPayload::KeyVaultSync(rmp_serde::from_slice(payload_bytes)?)),
+        MessageType::KeyVaultSyncV2 => Ok(DeserializedPayload::KeyVaultSyncV2(rmp_serde::from_slice(payload_bytes)?)),
         MessageType::Report => Ok(DeserializedPayload::Report(rmp_serde::from_slice(payload_bytes)?)),
         MessageType::CounterVote => Ok(DeserializedPayload::CounterVote(rmp_serde::from_slice(payload_bytes)?)),
         MessageType::ChannelMute => Ok(DeserializedPayload::ChannelMute(rmp_serde::from_slice(payload_bytes)?)),
@@ -1284,6 +1357,7 @@ pub enum DeserializedPayload {
     DeviceRevocation(DeviceRevocationPayload),
     SettingsSync(SettingsSyncPayload),
     KeyVaultSync(KeyVaultSyncPayload),
+    KeyVaultSyncV2(KeyVaultSyncV2Payload),
     Follow(FollowPayload),
     Unfollow(UnfollowPayload),
     // Decoded only so malformed payloads are rejected; the router

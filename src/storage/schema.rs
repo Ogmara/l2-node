@@ -203,6 +203,27 @@ pub mod cf {
     /// X25519 encryption public keys (protocol §2.4). Opaque public key material;
     /// EXCLUDED from snapshot DOMAIN_CFS (churns with devices, re-fetched on demand).
     pub const DEVICE_ENC_KEYS: &str = "device_enc_keys";
+    /// (wallet_address, 0xFF, enc_pub_hex) → JSON revoke record (l2-node
+    /// 0.156.0, `messages::enc_keys`): explicit `DeviceEncRevoke`s. Absorbing,
+    /// never reaped, capped per wallet. Excluded from snapshot DOMAIN_CFS.
+    pub const DEVICE_ENC_REVOKED: &str = "device_enc_revoked";
+    /// (wallet_address, 0xFF, keccak256(kem_pub)[32], enc_pub_hex) →
+    /// revoked_at (u64 BE) (l2-node 0.156.0): KEM keys retired by a revoke,
+    /// derived from DEVICE_ENC_REVOKED. Excluded from snapshot DOMAIN_CFS.
+    pub const DEVICE_ENC_RETIRED_KEM: &str = "device_enc_retired_kem";
+    /// (wallet_address, 0xFF, device_id_hex, 0xFF, enc_pub_hex) → order
+    /// (`ts` u64 BE ‖ `claim_id` 32 B) (l2-node 0.156.0): the legitimate binding
+    /// of each revoked key, by device — derived from DEVICE_ENC_REVOKED so the
+    /// per-device supersede recompute reads only that device's revoked keys.
+    /// Excluded from snapshot DOMAIN_CFS.
+    pub const DEVICE_ENC_REVOKED_BOUND: &str = "device_enc_revoked_bound";
+    /// (wallet_address, 0xFF, claim_id[32]) → msg_id[32] (l2-node 0.156.0):
+    /// the first envelope accepted for each `DeviceEncBinding` /
+    /// `DeviceEncRevoke` claim. A wallet signs the claim string, not the
+    /// payload bytes, so re-encoding one signed claim mints new envelopes;
+    /// a later envelope with an already-recorded claim is a Duplicate.
+    /// Excluded from snapshot DOMAIN_CFS.
+    pub const DEVICE_ENC_CLAIMS: &str = "device_enc_claims";
 
     /// (wallet_address, 0xFF, channel_id_be8) → last_read_ts (u64 BE) — per-user per-channel read cursor
     pub const CHANNEL_READ_STATE: &str = "channel_read_state";
@@ -436,6 +457,14 @@ pub mod cf {
     /// backup key). Per-wallet, last-write-wins; never gossiped, EXCLUDED from snapshot
     /// DOMAIN_CFS (user-private secret material — same rationale as `settings_sync`).
     pub const KEY_VAULT: &str = "key_vault";
+    /// wallet_address bytes → key vault v2 (KeyVaultSyncV2Payload minus
+    /// `updated_at`, JSON, l2-node 0.156.0, protocol §2.5.1, 0x3A). Same row
+    /// shape, LWW rule and tombstone as `key_vault`; opaque (the node never
+    /// parses `header`). Gossiped on the profile topic, backfilled only by
+    /// dm-sync revision 2, EXCLUDED from snapshot DOMAIN_CFS and identity-sync.
+    /// The `key_vault` (v1) row is kept alongside it. An older binary (0.143+)
+    /// opens the DB with this as an unknown CF and ignores it.
+    pub const KEY_VAULT_V2: &str = "key_vault_v2";
     /// (target_address, !timestamp:8, notification_id:32) → Notification JSON
     /// Reverse-chronological order. 30-day retention.
     pub const NOTIFICATIONS: &str = "notifications";
@@ -617,6 +646,10 @@ pub mod cf {
         DEVICE_WALLET_MAP,
         WALLET_DEVICES,
         DEVICE_ENC_KEYS,
+        DEVICE_ENC_REVOKED,
+        DEVICE_ENC_RETIRED_KEM,
+        DEVICE_ENC_REVOKED_BOUND,
+        DEVICE_ENC_CLAIMS,
         CHANNEL_READ_STATE,
         DM_READ_STATE,
         DELETED_CHANNELS,
@@ -636,6 +669,7 @@ pub mod cf {
         CHANNEL_MUTES,
         SETTINGS_SYNC,
         KEY_VAULT,
+        KEY_VAULT_V2,
         NOTIFICATIONS,
         PRIVATE_CHANNEL_KEYS,
         PRIVATE_CHANNEL_ANCHORS,
@@ -742,6 +776,12 @@ pub mod state_keys {
     /// have created (l2-node 0.142.0, `node::purge_unauthorized_device_
     /// registrations`).
     pub const DEVICE_REGISTRATIONS_PURGED_V1: &[u8] = b"migration_device_registrations_purged_v1";
+    /// Sentinel: set to 1 after the one-time rebuild of the device enc-key
+    /// directory from the stored envelopes (l2-node 0.156.0,
+    /// `node::rebuild_enc_key_directory`).
+    pub const ENC_KEY_DIRECTORY_REBUILT_V1: &[u8] = b"migration_enc_key_directory_rebuilt_v1";
+    /// Resume cursor of that rebuild: the last wallet it finished (bytes).
+    pub const ENC_KEY_DIRECTORY_REBUILD_CURSOR: &[u8] = b"migration_enc_key_directory_rebuild_cursor";
     /// Sentinel: set to 1 after CHANNEL_EDIT_DELETE_MSGS/DM_EDIT_DELETE_MSGS/
     /// NEWS_EDIT_DELETE are backfilled from existing MESSAGES (audit final
     /// pre-mainnet W6, l2-node 0.95.0+).
@@ -1743,6 +1783,15 @@ pub fn encode_channel_key_scope_prefix(key_scope: &[u8; 32]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `key_vault_v2` (l2-node 0.156.0) is opened with the DB and never part
+    /// of a snapshot, like `key_vault`.
+    #[test]
+    fn key_vault_v2_is_a_cf_and_never_in_snapshots() {
+        assert!(cf::ALL.contains(&cf::KEY_VAULT_V2));
+        assert!(!snapshot::DOMAIN_CFS.contains(&cf::KEY_VAULT_V2));
+        assert!(!snapshot::DOMAIN_CFS.contains(&cf::KEY_VAULT));
+    }
 
     #[test]
     fn message_key_upper_bound_sorts_after_any_real_key() {

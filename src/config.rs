@@ -1468,18 +1468,15 @@ fn default_notifications_max_stored_per_address() -> u64 {
 /// from the ingest side.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeviceEncConfig {
-    /// Days a `DEVICE_ENC_KEYS` tombstone (`"revoked": true`) is retained
-    /// before the reaper deletes it. `0` = unlimited. ACTIVE bindings
-    /// (`"revoked": false`) are NEVER deleted by the reaper regardless of
-    /// age — only tombstones have a TTL. Default 7 — short relative to
-    /// DM/notification retention (30 days) because no sync/backfill
-    /// protocol delivers these two message types (confirmed by checking
-    /// every `process_synced_message` call site), so the only path an
-    /// envelope can arrive is live gossip already gated to ±5 minutes by
-    /// the general timestamp-freshness check — 7 days is generous
-    /// margin, not a requirement. If a future change ever adds these
-    /// types to a backfill protocol's scope, this default should be
-    /// re-derived against that protocol's own max-age window.
+    /// Days a SUPERSEDE row in `DEVICE_ENC_KEYS` (a device rotated to a new
+    /// key) is retained, counted from when it was superseded, before the
+    /// reaper deletes it. `0` = unlimited. Never deleted: active keys, rows
+    /// with KEM history, and explicit revokes (l2-node 0.156.0 keeps those in
+    /// `DEVICE_ENC_REVOKED`). Default 7. A reaped row is not restored by a
+    /// replay (its envelope is a Duplicate by `msg_id` / claim): if a later,
+    /// earlier-dated revoke of the key that superseded it would make it the
+    /// device's newest key again, the device has no active key on this node
+    /// until the client re-publishes its unlisted key (protocol §2.4 residual).
     #[serde(default = "default_device_enc_tombstone_retention_days")]
     pub tombstone_retention_days: u64,
     /// How often the reaper sweeps `DEVICE_ENC_KEYS` for expired
@@ -4717,9 +4714,11 @@ max_stored_per_address = 1000
 
 [device_enc]
 # Device encryption-key tombstone retention (W15, l2-node 0.105.0+)
-# Days a DEVICE_ENC_KEYS tombstone is retained. 0 = unlimited. Active
-# bindings are never deleted regardless of age -- only tombstones have a
-# TTL. Enforced by the device-enc tombstone reaper.
+# Days a DEVICE_ENC_KEYS supersede tombstone (a device rotated to a new
+# key) is retained, counted from when it was superseded. 0 = unlimited.
+# Never deleted: active bindings, explicit revokes (0.156.0+: a revoked key
+# must stay revoked) and rows with KEM history (a later revoke must still
+# retire their KEM keys). Enforced by the device-enc tombstone reaper.
 tombstone_retention_days = 7
 # How often the reaper sweeps for expired tombstones.
 reap_interval_secs = 3600

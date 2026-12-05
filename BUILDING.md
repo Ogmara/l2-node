@@ -180,6 +180,15 @@ sudo ufw allow 41720/tcp  # libp2p TCP fallback
 # Port 41721 (API) stays behind reverse proxy — don't expose directly
 ```
 
+### Do not set SSLKEYLOGFILE
+
+libp2p's QUIC transport writes the TLS session secrets of every connection to
+the file named by `SSLKEYLOGFILE`, if that variable is set. Anyone who can read
+that file can decrypt the node's traffic, including connections protected by
+the hybrid post-quantum key exchange. It is a debugging aid only: never set it
+on a running node (check the service environment and Docker `-e` flags). Since
+0.156.0 the node logs a warning at startup when it is set.
+
 ## State Anchoring (optional)
 
 State anchoring publishes a Merkle root of L2 state to the Klever SC.

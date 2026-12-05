@@ -556,6 +556,8 @@ mod edit_delete_ride_along_tests {
             payload: rmp_serde::to_vec_named(&payload).unwrap(),
             signature: vec![],
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         storage
             .put_cf(schema::cf::NEWS_FEED, &schema::encode_news_key(ts, &msg_id), &[])
@@ -577,6 +579,8 @@ mod edit_delete_ride_along_tests {
             payload: rmp_serde::to_vec_named(&payload).unwrap(),
             signature: vec![],
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         storage
             .put_cf(schema::cf::NEWS_EDIT_DELETE, &schema::encode_news_key(ts, &msg_id), &[])
@@ -666,6 +670,8 @@ mod edit_delete_ride_along_tests {
             payload: rmp_serde::to_vec_named(&payload).unwrap(),
             signature: vec![],
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         storage.put_cf(schema::cf::MESSAGES, &req_id, &rmp_serde::to_vec_named(&env).unwrap()).unwrap();
         storage.put_verified_deletion_request(&erase, &req_id, author, base_ts + 3).unwrap();
@@ -718,6 +724,8 @@ mod edit_delete_ride_along_tests {
                 payload: rmp_serde::to_vec_named(&payload).unwrap(),
                 signature: vec![],
                 relay_path: vec![],
+                sig_alg: None,
+                signer_pk: None,
             };
             storage.put_cf(schema::cf::NEWS_FEED, &schema::encode_news_key(base_ts + n as u64, &id), &[]).unwrap();
             storage.put_cf(schema::cf::MESSAGES, &id, &rmp_serde::to_vec_named(&env).unwrap()).unwrap();
@@ -796,6 +804,8 @@ mod w37_followers_visibility_tests {
             payload: rmp_serde::to_vec_named(&payload).unwrap(),
             signature: vec![],
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         storage
             .put_cf(schema::cf::NEWS_FEED, &schema::encode_news_key(ts, &msg_id), &[])
@@ -829,6 +839,8 @@ mod w37_followers_visibility_tests {
             payload: rmp_serde::to_vec_named(&payload).unwrap(),
             signature: vec![],
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         storage
             .put_cf(schema::cf::NEWS_EDIT_DELETE, &schema::encode_news_key(ts, &msg_id), &[])
@@ -861,6 +873,8 @@ mod w37_followers_visibility_tests {
             payload: rmp_serde::to_vec_named(&payload).unwrap(),
             signature: vec![],
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         storage
             .put_cf(schema::cf::NEWS_REACTION_MSGS, &schema::encode_news_key(ts, &msg_id), &[])

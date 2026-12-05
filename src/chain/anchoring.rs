@@ -1625,7 +1625,7 @@ mod tests {
 
     #[test]
     fn test_build_sc_call_data() {
-        let signing_key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+        let signing_key = crate::crypto::generate_keypair();
         let klever = KleverConfig::default();
         let config = AnchoringConfig::default();
         let storage_dir = tempfile::tempdir().unwrap();

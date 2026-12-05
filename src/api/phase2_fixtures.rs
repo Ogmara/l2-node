@@ -79,6 +79,8 @@ fn env_on(network: &str, k: &Key, msg_type: MessageType, payload: Vec<u8>, ts: u
         payload,
         signature: sig.to_bytes().to_vec(),
         relay_path: vec![],
+        sig_alg: None,
+        signer_pk: None,
     };
     rmp_serde::to_vec_named(&env).unwrap()
 }
@@ -103,6 +105,8 @@ fn env_klever(k: &Key, msg_type: MessageType, payload: Vec<u8>, ts: u64) -> Vec<
         payload,
         signature: sig.to_bytes().to_vec(),
         relay_path: vec![],
+        sig_alg: None,
+        signer_pk: None,
     };
     rmp_serde::to_vec_named(&env).unwrap()
 }
@@ -212,6 +216,8 @@ fn delegation(w: &Key, dev: &Key, ts: u64) -> Vec<u8> {
         payload,
         signature: signing::sign_klever_message(&w.sk, claim.as_bytes()).to_bytes().to_vec(),
         relay_path: vec![],
+        sig_alg: None,
+        signer_pk: None,
     };
     rmp_serde::to_vec_named(&e).unwrap()
 }
@@ -596,7 +602,7 @@ fn enc_bind_claim(w: &Key, enc_pub: &str, device_id: &str, ts: u64) -> String {
 }
 
 fn enc_binding(w: &Key, enc_pub: &str, device_id: &str, ts: u64) -> Vec<u8> {
-    let payload = mp(&DeviceEncBindingPayload { device_id: device_id.into(), enc_pub: enc_pub.into() });
+    let payload = mp(&DeviceEncBindingPayload { device_id: device_id.into(), enc_pub: enc_pub.into(), kem_alg: None, kem_pub: None });
     let pk = w.sk.verifying_key().to_bytes();
     let e = Envelope {
         version: PROTOCOL_VERSION,
@@ -610,6 +616,8 @@ fn enc_binding(w: &Key, enc_pub: &str, device_id: &str, ts: u64) -> Vec<u8> {
             .to_bytes()
             .to_vec(),
         relay_path: vec![],
+        sig_alg: None,
+        signer_pk: None,
     };
     rmp_serde::to_vec_named(&e).unwrap()
 }

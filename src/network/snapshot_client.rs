@@ -1218,13 +1218,11 @@ mod tests {
         // verify_merkle_consistency against its own decoded chunks.
         use crate::network::snapshot::build_cache;
         use crate::storage::schema::snapshot::codec;
-        use ed25519_dalek::SigningKey;
-        use rand::rngs::OsRng;
 
         let (storage, _dir) = fresh_storage();
         seed_and_seal(&storage, 50);
 
-        let key = SigningKey::generate(&mut OsRng);
+        let key = crate::crypto::generate_keypair();
         let cache = build_cache(&storage, "testnet", "node1", &key, 64 * 1024, codec::NONE).unwrap();
 
         let mut decoded: HashMap<String, Vec<ChunkPayload>> = HashMap::new();
@@ -1253,13 +1251,11 @@ mod tests {
         // payload AFTER fetch and confirm verification fails.
         use crate::network::snapshot::build_cache;
         use crate::storage::schema::snapshot::codec;
-        use ed25519_dalek::SigningKey;
-        use rand::rngs::OsRng;
 
         let (storage, _dir) = fresh_storage();
         seed_and_seal(&storage, 50);
 
-        let key = SigningKey::generate(&mut OsRng);
+        let key = crate::crypto::generate_keypair();
         let cache = build_cache(&storage, "testnet", "node1", &key, 64 * 1024, codec::NONE).unwrap();
 
         let mut decoded: HashMap<String, Vec<ChunkPayload>> = HashMap::new();
@@ -1425,10 +1421,8 @@ mod tests {
     fn build_decoded(storage: &Storage) -> (SnapshotManifest, HashMap<String, DecodedChunks>) {
         use crate::network::snapshot::build_cache;
         use crate::storage::schema::snapshot::codec;
-        use ed25519_dalek::SigningKey;
-        use rand::rngs::OsRng;
 
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key = crate::crypto::generate_keypair();
         // 64-byte chunks: several chunks, so ordering across seqs is exercised.
         let cache = build_cache(storage, "testnet", "test_node", &signing_key, 64, codec::NONE)
             .expect("build_cache");
@@ -1630,13 +1624,11 @@ mod tests {
         // Re-applying the same snapshot at the same height returns Err.
         use crate::network::snapshot::build_cache;
         use crate::storage::schema::snapshot::codec;
-        use ed25519_dalek::SigningKey;
-        use rand::rngs::OsRng;
 
         let (source, _src_dir) = fresh_storage();
         seed_and_seal(&source, 100);
 
-        let signing = SigningKey::generate(&mut OsRng);
+        let signing = crate::crypto::generate_keypair();
         let cache = build_cache(&source, "testnet", "node1", &signing, 64 * 1024, codec::NONE)
             .unwrap();
 

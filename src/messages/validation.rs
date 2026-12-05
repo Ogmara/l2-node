@@ -1287,6 +1287,47 @@ pub fn validate_key_vault_sync(p: &KeyVaultSyncPayload) -> Result<(), Validation
     Ok(())
 }
 
+/// Maximum key-vault v2 body (`encrypted_vault`) size (l2-node 0.156.0, L2
+/// spec `MAX_KEY_VAULT_V2_SIZE`): the same 2 MiB as v1, so the v2 record
+/// costs the node what the v1 record does.
+pub const MAX_KEY_VAULT_V2_SIZE: usize = MAX_KEY_VAULT_SIZE;
+/// Maximum key-vault v2 `header` size (l2-node 0.156.0, L2 spec
+/// `MAX_KEY_VAULT_V2_HEADER`): 16 slots of ~100 bytes need far less.
+pub const MAX_KEY_VAULT_V2_HEADER: usize = 64 * 1024;
+
+/// Validate a key-vault v2 payload (0x3A, l2-node 0.156.0, protocol §2.5.1).
+/// Structure only, exactly like [`validate_key_vault_sync`]: the node never
+/// parses `header` nor decrypts the body. `nonce` is fixed-width by the type.
+pub fn validate_key_vault_sync_v2(p: &KeyVaultSyncV2Payload) -> Result<(), ValidationError> {
+    if p.header.is_empty() {
+        return Err(ValidationError("key-vault v2 header must not be empty".into()));
+    }
+    if p.header.len() > MAX_KEY_VAULT_V2_HEADER {
+        return Err(ValidationError(format!(
+            "key-vault v2 header too large: {} > {} bytes",
+            p.header.len(),
+            MAX_KEY_VAULT_V2_HEADER
+        )));
+    }
+    if p.encrypted_vault.is_empty() {
+        return Err(ValidationError("encrypted_vault must not be empty".into()));
+    }
+    if p.encrypted_vault.len() > MAX_KEY_VAULT_V2_SIZE {
+        return Err(ValidationError(format!(
+            "encrypted_vault too large: {} > {} bytes",
+            p.encrypted_vault.len(),
+            MAX_KEY_VAULT_V2_SIZE
+        )));
+    }
+    if p.encrypted_vault.len() < 16 {
+        return Err(ValidationError("encrypted_vault too small to be valid AEAD".into()));
+    }
+    if p.format_version < 2 {
+        return Err(ValidationError("key-vault v2 format_version must be >= 2".into()));
+    }
+    Ok(())
+}
+
 /// Validate a device revocation payload.
 pub fn validate_device_revocation(p: &DeviceRevocationPayload) -> Result<(), ValidationError> {
     // 32-byte Ed25519 public key, hex-encoded = 64 chars
@@ -1438,7 +1479,10 @@ pub fn validate_channel_key_envelope(
     if p.device_id.len() != 64 || !p.device_id.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(ValidationError("device_id must be 64 hex chars".into()));
     }
-    if p.eph_pub.iter().all(|&b| b == 0) {
+    // A classic (v1) wrap never has an all-zero ephemeral key; a hybrid
+    // one (`wrap_alg`, l2-node 0.156.0) always does — its shape is checked
+    // at router Step 4b2.
+    if p.wrap_alg.is_none() && p.eph_pub.iter().all(|&b| b == 0) {
         return Err(ValidationError("eph_pub must not be all-zero".into()));
     }
     if p.wrapped.len() != WRAPPED_KEY_LEN {
@@ -1488,6 +1532,39 @@ mod tests {
     use super::*;
     use serde::Serialize;
 
+    /// Every branch of `validate_key_vault_sync_v2` (l2-node 0.156.0).
+    #[test]
+    fn key_vault_v2_structure_checks() {
+        let ok = KeyVaultSyncV2Payload {
+            header: vec![1; MAX_KEY_VAULT_V2_HEADER],
+            nonce: [0; 24],
+            encrypted_vault: vec![2; 16],
+            format_version: 2,
+            updated_at: 1,
+        };
+        assert!(validate_key_vault_sync_v2(&ok).is_ok());
+        assert!(validate_key_vault_sync_v2(&KeyVaultSyncV2Payload { format_version: 3, ..ok.clone() }).is_ok());
+        assert!(validate_key_vault_sync_v2(&KeyVaultSyncV2Payload {
+            encrypted_vault: vec![2; MAX_KEY_VAULT_V2_SIZE],
+            ..ok.clone()
+        })
+        .is_ok());
+        let bad = [
+            KeyVaultSyncV2Payload { header: vec![], ..ok.clone() },
+            KeyVaultSyncV2Payload { header: vec![1; MAX_KEY_VAULT_V2_HEADER + 1], ..ok.clone() },
+            KeyVaultSyncV2Payload { encrypted_vault: vec![], ..ok.clone() },
+            KeyVaultSyncV2Payload { encrypted_vault: vec![2; 15], ..ok.clone() },
+            KeyVaultSyncV2Payload { encrypted_vault: vec![2; MAX_KEY_VAULT_V2_SIZE + 1], ..ok.clone() },
+            KeyVaultSyncV2Payload { format_version: 1, ..ok.clone() },
+            KeyVaultSyncV2Payload { format_version: 0, ..ok.clone() },
+        ];
+        for (i, p) in bad.iter().enumerate() {
+            assert!(validate_key_vault_sync_v2(p).is_err(), "case {i}");
+        }
+        assert_eq!(MAX_KEY_VAULT_V2_SIZE, 2 * 1_048_576);
+        assert_eq!(MAX_KEY_VAULT_V2_HEADER, 65_536);
+    }
+
     fn dm_key_envelope() -> super::super::types::ChannelKeyEnvelopePayload {
         super::super::types::ChannelKeyEnvelopePayload {
             key_scope: [1u8; 32],
@@ -1502,6 +1579,8 @@ mod tests {
             wrapped: vec![0u8; WRAPPED_KEY_LEN],
             key_commitment: None,
             key_ts: None,
+            wrap_alg: None,
+            kem_ct: None,
         }
     }
 

@@ -112,6 +112,8 @@ fn signed<P: serde::Serialize>(w: &W, msg_type: MessageType, payload: &P, ts: u6
         payload,
         signature: sig.to_bytes().to_vec(),
         relay_path: vec![],
+        sig_alg: None,
+        signer_pk: None,
     };
     (rmp_serde::to_vec_named(&env).unwrap(), msg_id)
 }

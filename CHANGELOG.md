@@ -5,6 +5,83 @@ All notable changes to the Ogmara L2 node will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.156.0] - 2026-12-05
+
+Post-quantum hardening, node side (plan Phase 3; protocol §2.4, §2.5.1,
+§4.1.7, §8.1, §8.1.6, §8.5.5a). Clients that use the new formats follow in
+their own releases; the testnet activation instant (`PQ_KEM_ACTIVATION_MS`)
+is still unset, so classic wraps keep working there until it is set.
+
+### Added
+
+- **Hybrid (X-Wing: ML-KEM-768 + X25519) device keys and key wraps.**
+  `DeviceEncBinding` (0x36) can carry `kem_alg` / `kem_pub` (claim v2,
+  `ogmara-enc-bind-v2:`), `ChannelKeyEnvelope` (0x61) can carry `wrap_alg` /
+  `kem_ct`. Size and shape checks per protocol §8.1.6; an unknown algorithm id
+  is refused as `unsupported_kem_alg` / `unsupported_wrap_alg` (gossip
+  `Ignore`, after the envelope signature verified). `GET /users/{addr}/enc-keys`
+  and `GET /keys/{scope}` serve the new fields.
+- **Cutover constant** `PQ_KEM_ACTIVATION_MS` (mainnet `0`, testnet unset):
+  from it on, classic 0x61 / legacy 0x60 envelopes are refused
+  (`key_wrap_pq_required`, gossip `Ignore`, sync neutral), with a per-peer
+  signature-check budget (60/min) for the refusal classes. `/health` may show
+  `pq_kem_activation_ms`.
+- **Key vault v2** (`KeyVaultSyncV2`, 0x3A): random vault root key sealed in
+  slots, stored opaque in the new CF `key_vault_v2` with the `key_vault`
+  rules (LWW with drift bound, `(env_ts, msg_id)` tie-break, account-deletion
+  tombstone), own rate category (10/min), profile-topic gossip, never in
+  snapshots or identity-sync. `GET /api/v1/key-vault-v2` (host-bound, own
+  wallet); its 404 body carries an advisory `dm_sync_head`.
+- **dm-sync revision 2**: the vault v2 in a multi-page head (`DmHeadCursor`,
+  whole units deferred, never skipped), hybrid DM wraps served as stored;
+  revision-1 requesters are withheld hybrid wraps and 0x3A (scan caps
+  4,000 / 128 per author and conversation); `DmSyncResponse.revision` and
+  `head_withheld`. The head status is `complete` only when every fan-out peer
+  (at least two) delivered a clean revision-2 first page.
+- **identity-sync revision 1**: v2 bindings only to requesters that can
+  verify them.
+- **Envelope signature agility (format only)**: trailing `sig_alg` /
+  `signer_pk` fields. Algorithm-0 envelopes encode byte for byte as before.
+  Any present agility field is refused as `unsupported_sig_alg` (API 400,
+  gossip `Ignore`, sync neutral, never cached by `msg_id`); the envelope
+  decoder is written by hand so it never rejects bytes a 0.155 node accepts.
+  All account-key signatures go through one dispatch point
+  (`verify_author_signature`).
+- `/health` features: `pq_kem_v1`, `key_vault_v2`.
+- New column families: `device_enc_revoked`, `device_enc_retired_kem`,
+  `device_enc_revoked_bound`, `device_enc_claims`, `key_vault_v2`. An older
+  binary (0.143+) opens the database with them as unknown CFs and ignores
+  them.
+
+### Changed
+
+- **Device encryption-key directory rebuilt** (`messages::enc_keys`):
+  order-independent last-write-wins by `(ts, claim_id)` where `claim_id` =
+  Keccak-256 of the signed claim string (the envelope `msg_id` is
+  malleable); one active key per device, recomputed from stored state; a
+  re-encoded copy of a claim is a `Duplicate`; ≤ 128 rows per wallet with
+  oldest-superseded eviction. A one-time background rebuild re-verifies
+  every stored claim (resumable, lock released in 20 ms slices).
+- `ed25519-dalek` 2.2 → 3.0 (curve25519-dalek 5.1); key generation fills 32
+  OS-RNG bytes (`crypto::generate_keypair`). Verification semantics unchanged.
+
+### Removed
+
+- Unused dependencies `x25519-dalek`, `aes-gcm`, `hkdf` (still present only
+  as libp2p transport dependencies).
+
+### Security
+
+- **Revoked device keys stay revoked**: explicit revokes are absorbing (own CF,
+  ≤ 1,024 per wallet; `enc_key_revoked` / `enc_key_revocations_full`), and a
+  revoked key's KEM keys are retired.
+- **RUSTSEC-2026-0620 cleared for real**: the `curve25519-dalek` 4.1.3 copy
+  (shipped code; its AVX-512 backend only builds on nightly, so it was not
+  reachable in our stable builds) is gone with the dalek 3.x move;
+  `.cargo/audit.toml` ignores nothing. `cargo audit`: 0 vulnerabilities.
+- Startup warning when `SSLKEYLOGFILE` is set (libp2p's QUIC/TLS would write
+  session secrets to it); see BUILDING.md.
+
 ## [0.155.0] - 2026-12-02
 
 ### Changed

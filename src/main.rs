@@ -178,6 +178,7 @@ async fn main() -> Result<()> {
             let cfg = config::Config::load(&config_path)?;
             init_logging(&cfg.logging);
             info!("Ogmara L2 Node v{}", env!("CARGO_PKG_VERSION"));
+            warn_if_tls_keylog(std::env::var_os("SSLKEYLOGFILE").is_some());
 
             let node = node::Node::init(cfg).await?;
             node.run().await
@@ -495,6 +496,22 @@ async fn main() -> Result<()> {
 /// `RUST_LOG` (checked first, below) can still override this per target.
 const NOISY_THIRD_PARTY_TARGETS: &[(&str, &str)] = &[("libp2p_gossipsub", "warn")];
 
+/// Warn at startup when `SSLKEYLOGFILE` is set (l2-node 0.156.0, PQ plan §2
+/// item 13): libp2p's QUIC/TLS stack writes the session secrets of every
+/// connection to that file, which defeats the transport encryption (including
+/// its hybrid post-quantum key exchange) for anyone who can read it. A
+/// debugging aid only; never set it on a running node. Returns whether it
+/// warned.
+fn warn_if_tls_keylog(set: bool) -> bool {
+    if set {
+        tracing::warn!(
+            "SSLKEYLOGFILE is set: TLS session secrets of every QUIC connection are written to that file; \
+             unset it unless you are debugging (see BUILDING.md)"
+        );
+    }
+    set
+}
+
 /// Initialize the tracing subscriber based on logging config.
 fn init_logging(logging: &config::LoggingConfig) {
     use tracing_subscriber::EnvFilter;
@@ -519,5 +536,14 @@ fn init_logging(logging: &config::LoggingConfig) {
                 .with_env_filter(filter)
                 .init();
         }
+    }
+}
+
+#[cfg(test)]
+mod startup_tests {
+    #[test]
+    fn tls_keylog_warning_fires_only_when_set() {
+        assert!(super::warn_if_tls_keylog(true));
+        assert!(!super::warn_if_tls_keylog(false));
     }
 }

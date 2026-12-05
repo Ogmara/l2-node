@@ -917,6 +917,8 @@ mod tests {
             payload: vec![],
             signature: vec![],
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         let at = Item::new(vec![0; MAX_EVIDENCE_BYTES], &env);
         assert!(!at.oversized());

@@ -491,9 +491,11 @@ max_stored_per_address = 1000
 
 [device_enc]
 # Device encryption-key tombstone retention (W15, l2-node 0.105.0+)
-# Days a DEVICE_ENC_KEYS tombstone is retained. 0 = unlimited. Active
-# bindings are never deleted regardless of age -- only tombstones have a
-# TTL. Enforced by the device-enc tombstone reaper.
+# Days a DEVICE_ENC_KEYS supersede tombstone (a device rotated to a new
+# key) is retained, counted from when it was superseded. 0 = unlimited.
+# Never deleted: active bindings, explicit revokes (0.156.0+: a revoked key
+# must stay revoked) and rows with KEM history (a later revoke must still
+# retire their KEM keys). Enforced by the device-enc tombstone reaper.
 tombstone_retention_days = 7
 # How often the reaper sweeps for expired tombstones.
 reap_interval_secs = 3600

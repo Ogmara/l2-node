@@ -102,8 +102,17 @@ fn mp_str(out: &mut Vec<u8>, s: &str) {
     out.extend_from_slice(b);
 }
 fn mp_bin(out: &mut Vec<u8>, b: &[u8]) {
-    assert!(b.len() < 256);
-    out.extend_from_slice(&[0xc4, b.len() as u8]);
+    match u16::try_from(b.len()) {
+        Ok(n) if n < 256 => out.extend_from_slice(&[0xc4, n as u8]),
+        Ok(n) => {
+            out.push(0xc5);
+            out.extend_from_slice(&n.to_be_bytes());
+        }
+        Err(_) => {
+            out.push(0xc6);
+            out.extend_from_slice(&(b.len() as u32).to_be_bytes());
+        }
+    }
     out.extend_from_slice(b);
 }
 fn mp_uint(out: &mut Vec<u8>, v: u64) {
@@ -187,6 +196,8 @@ fn sign_env(k: &Key, msg_type: MessageType, payload: Vec<u8>, ts: u64) -> Vec<u8
         payload,
         signature: sig.to_bytes().to_vec(),
         relay_path: vec![],
+        sig_alg: None,
+        signer_pk: None,
     })
     .unwrap()
 }
@@ -221,6 +232,8 @@ fn delegation(w: &Key, dev: &Key, ts: u64) -> Vec<u8> {
         payload,
         signature: signing::sign_klever_message(&w.sk, claim.as_bytes()).to_bytes().to_vec(),
         relay_path: vec![],
+        sig_alg: None,
+        signer_pk: None,
     })
     .unwrap()
 }
@@ -400,7 +413,9 @@ fn dm_scope_ignores_commitment_fields() {
         nonce: [4; 24],
         wrapped: vec![5; 48],
         key_commitment: Some([0; 32]),
-        key_ts: Some(u64::MAX),
+        key_ts: Some(1),
+        wrap_alg: None,
+        kem_ct: None,
     };
     let raw = sign_env(&a, MessageType::ChannelKeyEnvelope, rmp_serde::to_vec_named(&p).unwrap(), now());
     match r.process_message(&raw) {
@@ -410,6 +425,165 @@ fn dm_scope_ignores_commitment_fields() {
     let rec = r.storage().get_channel_key_envelope(&p.key_scope, &b.addr, &a.addr, &p.device_id, 1).unwrap().unwrap();
     let v: serde_json::Value = serde_json::from_slice(&rec).unwrap();
     assert_eq!(v["msg_id"], hex::encode(msg_id_of(&raw)), "DM records gain msg_id too");
+    assert_eq!(v["key_ts"], 1, "0.156.0: DM records carry key_ts");
+    assert!(v.get("key_commitment").is_none(), "DM key_commitment stays ignored");
+    // 0.156.0: a DM key_ts must satisfy 0 < key_ts <= envelope timestamp.
+    for bad in [0, u64::MAX] {
+        let q = ChannelKeyEnvelopePayload { key_ts: Some(bad), epoch: 2, ..p.clone() };
+        let res = r.process_message(&sign_env(&a, MessageType::ChannelKeyEnvelope, rmp_serde::to_vec_named(&q).unwrap(), now()));
+        assert_eq!(rejection_code(&res).as_deref(), Some("key_commitment_invalid"), "key_ts {bad}");
+    }
+}
+
+// ---------------------------------------------------------------------
+// Hybrid key wraps (l2-node 0.156.0, protocol §8.1.6)
+// ---------------------------------------------------------------------
+
+/// A DM-scope wrap from `a` to `b`; hybrid (`wrap_alg` 1) unless changed.
+fn dm_wrap(a: &Key, b: &Key, epoch: u64) -> ChannelKeyEnvelopePayload {
+    ChannelKeyEnvelopePayload {
+        key_scope: crypto::compute_conversation_id(&a.addr, &b.addr),
+        scope_kind: key_scope_kind::DM,
+        epoch,
+        target: b.addr.clone(),
+        device_id: "ab".repeat(32),
+        peer: Some(b.addr.clone()),
+        channel_id: None,
+        eph_pub: [0; 32],
+        nonce: [4; 24],
+        wrapped: vec![5; 48],
+        key_commitment: None,
+        key_ts: Some(1),
+        wrap_alg: Some(WRAP_ALG_XWING),
+        kem_ct: Some(vec![6; XWING_CT_LEN]),
+    }
+}
+
+fn classic(p: ChannelKeyEnvelopePayload) -> ChannelKeyEnvelopePayload {
+    ChannelKeyEnvelopePayload { eph_pub: [3; 32], wrap_alg: None, kem_ct: None, ..p }
+}
+
+fn signed(a: &Key, p: &ChannelKeyEnvelopePayload, ts: u64) -> Vec<u8> {
+    sign_env(a, MessageType::ChannelKeyEnvelope, rmp_serde::to_vec_named(p).unwrap(), ts)
+}
+
+#[test]
+fn hybrid_wrap_shape_rules() {
+    let (r, _d) = router();
+    let (a, b) = (wallet(1), wallet(2));
+    let ts = now();
+    let invalid = |p: ChannelKeyEnvelopePayload| matches!(r.process_message(&signed(&a, &p, ts)), RouteResult::Invalid(_));
+    let good = dm_wrap(&a, &b, 1);
+    assert!(invalid(ChannelKeyEnvelopePayload { kem_ct: Some(vec![6; XWING_CT_LEN - 1]), ..good.clone() }), "kem_ct length");
+    assert!(invalid(ChannelKeyEnvelopePayload { eph_pub: [1; 32], ..good.clone() }), "non-zero eph_pub");
+    assert!(invalid(ChannelKeyEnvelopePayload { wrapped: vec![5; 47], ..good.clone() }), "wrapped length");
+    assert!(invalid(ChannelKeyEnvelopePayload { kem_ct: None, ..good.clone() }), "wrap_alg without kem_ct");
+    assert!(invalid(ChannelKeyEnvelopePayload { wrap_alg: None, ..good.clone() }), "kem_ct without wrap_alg");
+    assert!(invalid(ChannelKeyEnvelopePayload { key_ts: None, ..good.clone() }), "hybrid DM wrap without key_ts");
+    assert!(invalid(ChannelKeyEnvelopePayload { wrap_alg: Some(2), kem_ct: Some(vec![1; KEM_CT_MAX_UNKNOWN_LEN + 1]), ..good.clone() }), "oversized unknown");
+    let unknown = ChannelKeyEnvelopePayload { wrap_alg: Some(2), kem_ct: Some(vec![1; 100]), ..good.clone() };
+    assert_eq!(rejection_code(&r.process_message(&signed(&a, &unknown, ts))).as_deref(), Some("unsupported_wrap_alg"));
+    // A forged unknown-alg envelope is Invalid, not "unsupported".
+    let mut forged: Envelope = rmp_serde::from_slice(&signed(&a, &ChannelKeyEnvelopePayload { epoch: 9, ..unknown }, ts)).unwrap();
+    forged.signature[0] ^= 1;
+    assert!(matches!(r.process_message(&rmp_serde::to_vec_named(&forged).unwrap()), RouteResult::Invalid(_)));
+    // The good one is stored with its hybrid fields, served as hex.
+    let raw = signed(&a, &good, ts);
+    assert!(matches!(r.process_message(&raw), RouteResult::Accepted { .. }));
+    let rec = r.storage().get_channel_key_envelope(&good.key_scope, &b.addr, &a.addr, &good.device_id, 1).unwrap().unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&rec).unwrap();
+    assert_eq!(v["wrap_alg"], 1);
+    assert_eq!(v["kem_ct"], hex::encode(vec![6u8; XWING_CT_LEN]));
+    assert_eq!(v["eph_pub"], hex::encode([0u8; 32]));
+    // A classic record has neither field.
+    let c = classic(dm_wrap(&a, &b, 2));
+    assert!(matches!(r.process_message(&signed(&a, &c, ts)), RouteResult::Accepted { .. }));
+    let rec = r.storage().get_channel_key_envelope(&c.key_scope, &b.addr, &a.addr, &c.device_id, 2).unwrap().unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&rec).unwrap();
+    assert!(v.get("wrap_alg").is_none() && v.get("kem_ct").is_none());
+}
+
+#[test]
+fn activation_refuses_classic_wraps_and_legacy_0x60() {
+    let (r, _d) = router();
+    let (a, b) = (wallet(1), wallet(2));
+    let ts = now();
+    r.set_pq_activation_ms(ts);
+    // Before activation: classic accepted.
+    assert!(matches!(r.process_message(&signed(&a, &classic(dm_wrap(&a, &b, 1)), ts - 1)), RouteResult::Accepted { .. }));
+    // At activation: classic refused with the code, hybrid accepted.
+    let classic_at = signed(&a, &classic(dm_wrap(&a, &b, 2)), ts);
+    let res = r.process_message(&classic_at);
+    assert_eq!(rejection_code(&res).as_deref(), Some("key_wrap_pq_required"));
+    assert!(router_mod::is_pq_neutral_refusal(match &res { RouteResult::Rejected(m) => m, _ => unreachable!() }));
+    assert!(!r.storage().message_exists(&msg_id_of(&classic_at)).unwrap());
+    assert!(matches!(r.process_message(&signed(&a, &dm_wrap(&a, &b, 2), ts)), RouteResult::Accepted { .. }));
+    // Seen-cached after the signature verified: a forged copy with the same
+    // msg_id gets the cached refusal, not a fresh (Invalid) verdict.
+    let mut forged: Envelope = rmp_serde::from_slice(&classic_at).unwrap();
+    forged.signature[0] ^= 1;
+    assert_eq!(rejection_code(&r.process_message(&rmp_serde::to_vec_named(&forged).unwrap())).as_deref(), Some("key_wrap_pq_required"));
+    // Sync path: refused the same way, never cached.
+    let synced = signed(&a, &classic(dm_wrap(&a, &b, 3)), ts + 1);
+    assert_eq!(rejection_code(&r.process_synced_message(&synced)).as_deref(), Some("key_wrap_pq_required"));
+    let mut forged: Envelope = rmp_serde::from_slice(&synced).unwrap();
+    forged.signature[0] ^= 1;
+    assert!(matches!(r.process_message(&rmp_serde::to_vec_named(&forged).unwrap()), RouteResult::Invalid(_)));
+    // Legacy 0x60 from activation.
+    let legacy = sign_env(&a, MessageType::PrivateChannelKeyDistribution, vec![0x80], ts);
+    assert_eq!(rejection_code(&r.process_message(&legacy)).as_deref(), Some("key_wrap_pq_required"));
+}
+
+#[test]
+fn pq_sig_budget_classes() {
+    let (a, b) = (wallet(1), wallet(2));
+    let act = 1_000;
+    let class = |raw: &[u8]| router_mod::is_pq_sig_budget_class(raw, act);
+    assert!(class(&signed(&a, &classic(dm_wrap(&a, &b, 1)), act)));
+    assert!(!class(&signed(&a, &classic(dm_wrap(&a, &b, 1)), act - 1)));
+    assert!(!class(&signed(&a, &dm_wrap(&a, &b, 1), act)), "hybrid is not a refusal class");
+    let unknown = ChannelKeyEnvelopePayload { wrap_alg: Some(2), ..dm_wrap(&a, &b, 1) };
+    assert!(class(&signed(&a, &unknown, 0)));
+    // Malformed is not a refusal class: it stays Invalid (P5 penalty).
+    let malformed = ChannelKeyEnvelopePayload { wrap_alg: Some(2), kem_ct: None, ..dm_wrap(&a, &b, 1) };
+    assert!(!class(&signed(&a, &malformed, 0)));
+    let oversized = ChannelKeyEnvelopePayload { kem_ct: Some(vec![1; KEM_CT_MAX_UNKNOWN_LEN + 1]), ..unknown.clone() };
+    assert!(!class(&signed(&a, &oversized, 0)));
+    assert!(class(&sign_env(&a, MessageType::PrivateChannelKeyDistribution, vec![0x80], act)));
+    let bind = |alg: u8| {
+        let p = DeviceEncBindingPayload { device_id: "11".repeat(32), enc_pub: "aa".repeat(32), kem_alg: Some(alg), kem_pub: Some("00".into()) };
+        sign_env(&a, MessageType::DeviceEncBinding, rmp_serde::to_vec_named(&p).unwrap(), 5)
+    };
+    assert!(class(&bind(2)));
+    assert!(!class(&bind(KEM_ALG_XWING768)));
+    let bad_hex = DeviceEncBindingPayload { device_id: "11".repeat(32), enc_pub: "aa".repeat(32), kem_alg: Some(2), kem_pub: Some("zz".into()) };
+    assert!(!class(&sign_env(&a, MessageType::DeviceEncBinding, rmp_serde::to_vec_named(&bad_hex).unwrap(), 5)));
+}
+
+/// DoS bound re-derived for v2 (protocol §8.1.6): the largest 0x61 the node
+/// can be asked to look at (an unknown wrap_alg with a 4 KiB kem_ct, every
+/// string at its cap) stays far below the 256 KiB gossip limit, and a real
+/// X-Wing wrap is ≈ 1.5–1.8 KB.
+#[test]
+fn hybrid_wrap_encoded_size_bounds() {
+    let (a, b) = (wallet(1), wallet(2));
+    let long = format!("klv1{}", "q".repeat(crate::messages::validation::MAX_KLEVER_ADDRESS_LEN - 4));
+    let max = ChannelKeyEnvelopePayload {
+        target: long.clone(),
+        peer: Some(long),
+        key_commitment: Some([1; 32]),
+        key_ts: Some(u64::MAX),
+        wrap_alg: Some(255),
+        kem_ct: Some(vec![0xff; KEM_CT_MAX_UNKNOWN_LEN]),
+        ..dm_wrap(&a, &b, u64::MAX)
+    };
+    // rmp_serde writes `Vec<u8>` as an integer array (up to 2 bytes per
+    // byte, and the payload is nested once more inside the envelope), so
+    // these are upper bounds of the `bin` wire form clients send.
+    let max_len = signed(&a, &max, u64::MAX).len();
+    assert!(max_len < 32 * 1024, "max 0x61 = {max_len} B, gossip limit 256 KiB");
+    let real = signed(&a, &dm_wrap(&a, &b, 1), now()).len();
+    assert!(real < 6 * 1024, "X-Wing wrap = {real} B (≈ 1.6 KB as bin)");
 }
 
 #[test]
@@ -631,6 +805,8 @@ fn decodes_js_map_form_and_positional_array_forms() {
             payload: bytes,
             signature: vec![0; 64],
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         assert_eq!(
             routes::gossip_topic_for_envelope(&env, NET),
@@ -853,7 +1029,111 @@ async fn health_advertises_key_commitment_feature() {
     let res = routes::health(Extension(state)).await.into_response();
     let (_, body) = body_of(res).await;
     let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(v["features"], json!(["key_commitment_v1"]));
+    assert_eq!(v["features"], json!(["key_commitment_v1", "pq_kem_v1", "key_vault_v2"]));
+    assert!(v.get("pq_kem_activation_ms").is_none(), "testnet activation not set yet");
+}
+
+/// A 0x3A shaped the way sdk-js sends it — a MessagePack MAP with `bin`
+/// fields (bin8 nonce, bin16 header, bin32 body) — is accepted and stored
+/// (plan 3B wire-format item; spec compliance N9).
+#[tokio::test]
+async fn key_vault_v2_js_wire_shape_is_accepted() {
+    let (r, _d) = router();
+    let state = state_for(r);
+    let w = wallet(32);
+    let (header, body) = (vec![7u8; 300], vec![8u8; 70_000]);
+    let mut p = Vec::new();
+    mp_map(&mut p, 5);
+    mp_str(&mut p, "header");
+    mp_bin(&mut p, &header);
+    mp_str(&mut p, "nonce");
+    mp_bin(&mut p, &[4u8; 24]);
+    mp_str(&mut p, "encrypted_vault");
+    mp_bin(&mut p, &body);
+    mp_str(&mut p, "format_version");
+    mp_uint(&mut p, 2);
+    mp_str(&mut p, "updated_at");
+    mp_uint(&mut p, now());
+    assert_eq!(p[0], 0x85, "fixmap with 5 entries");
+    assert_eq!(&p[8..11], &[0xc5, 0x01, 0x2c], "bin16 header");
+    let raw = sign_env(&w, MessageType::KeyVaultSyncV2, p, now());
+    let (status, body_resp) = post(&state, &w, raw).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body_resp));
+    let stored: serde_json::Value =
+        serde_json::from_slice(&state.storage.get_key_vault_v2(&w.addr).unwrap().unwrap()).unwrap();
+    assert_eq!(stored["header"], json!(header));
+    assert_eq!(stored["encrypted_vault"].as_array().unwrap().len(), body.len());
+}
+
+/// An envelope with an unknown `sig_alg` (protocol §4.1.7) is answered
+/// `400 {"error":"unsupported_sig_alg"}` on `POST /messages`.
+#[tokio::test]
+async fn post_with_unknown_sig_alg_is_400_unsupported() {
+    let (r, _d) = router();
+    let state = state_for(r);
+    let w = wallet(33);
+    let p = KeyVaultSyncV2Payload {
+        header: vec![9; 40],
+        nonce: [4; 24],
+        encrypted_vault: vec![5; 32],
+        format_version: 2,
+        updated_at: now(),
+    };
+    let raw = sign_env(&w, MessageType::KeyVaultSyncV2, rmp_serde::to_vec_named(&p).unwrap(), now());
+    let mut env: Envelope = rmp_serde::from_slice(&raw).unwrap();
+    env.sig_alg = Some(3);
+    let (status, body) = post(&state, &w, rmp_serde::to_vec_named(&env).unwrap()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["error"], json!("unsupported_sig_alg"));
+}
+
+/// `GET /api/v1/key-vault-v2` (l2-node 0.156.0): a 0x3A published through
+/// `POST /messages` comes back as stored; before that the 404 body reports
+/// this process's dm-sync head state for the caller's wallet.
+#[tokio::test]
+async fn key_vault_v2_round_trip_and_404_head_state() {
+    use crate::storage::rocks::DmSyncHeadState;
+    let (r, _d) = router();
+    let state = state_for(r);
+    let w = wallet(31);
+    let get = || async { body_of(routes::get_key_vault_v2(Extension(state.clone()), auth(&w)).await.into_response()).await };
+
+    for (head, want) in [
+        (None, "unknown"),
+        (Some(DmSyncHeadState::Incomplete), "incomplete"),
+        (Some(DmSyncHeadState::Complete), "complete"),
+    ] {
+        if let Some(h) = head {
+            state.storage.set_dm_sync_head(&w.addr, h);
+        }
+        let (status, body) = get().await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v, json!({"error": "not_found", "dm_sync_head": want}));
+    }
+
+    let p = KeyVaultSyncV2Payload {
+        header: vec![9; 40],
+        nonce: [4; 24],
+        encrypted_vault: vec![5; 32],
+        format_version: 2,
+        updated_at: now(),
+    };
+    let raw = sign_env(&w, MessageType::KeyVaultSyncV2, rmp_serde::to_vec_named(&p).unwrap(), now());
+    let (status, body) = post(&state, &w, raw).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let (status, body) = get().await;
+    assert_eq!(status, StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["header"], json!(p.header));
+    assert_eq!(v["nonce"], json!(p.nonce));
+    assert_eq!(v["encrypted_vault"], json!(p.encrypted_vault));
+    assert_eq!(v["format_version"], json!(2));
+    // The v1 endpoint still serves v1 only.
+    let (status, _) =
+        body_of(routes::get_key_vault(Extension(state.clone()), auth(&w)).await.into_response()).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
 /// Pins the key-commitment known-answer vectors (key_ts bound into the

@@ -35,6 +35,9 @@ pub enum CryptoError {
     InvalidKeyLength { expected: usize, got: usize },
     #[error("bech32 encoding error: {0}")]
     Bech32Error(String),
+    /// A signature algorithm this node does not admit (protocol §4.1.7).
+    #[error("unsupported signature algorithm")]
+    UnsupportedSigAlg,
 }
 
 /// Compute Keccak-256 hash of the given data.
@@ -135,9 +138,22 @@ pub fn address_to_node_id(address: &str) -> Result<String, CryptoError> {
     Ok(compute_node_id(&vk))
 }
 
-/// Generate a new random Ed25519 key pair for node identity.
+/// Generate a new random Ed25519 key pair (node identity, tests).
+///
+/// 32 bytes from the operating system's CSPRNG as the secret key — exactly
+/// what `SigningKey::generate` does. ed25519-dalek 3.x (l2-node 0.156.0)
+/// takes a rand_core 0.10 RNG, while the node's `rand` stays on 0.8; filling
+/// the bytes here keeps one key-generation path for both.
 pub fn generate_keypair() -> SigningKey {
-    SigningKey::generate(&mut rand::rngs::OsRng)
+    use rand::RngCore;
+    let mut secret = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut secret);
+    let key = SigningKey::from_bytes(&secret);
+    // The key holds its own copy (ZeroizeOnDrop); clear the stack one, like
+    // the other key-handling sites (code audit 3C N2).
+    secret.fill(0);
+    std::hint::black_box(&secret);
+    key
 }
 
 /// Compute a deterministic DM conversation ID from two Klever addresses.

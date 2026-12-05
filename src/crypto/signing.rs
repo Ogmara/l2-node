@@ -34,16 +34,20 @@ pub fn sign_klever_message(signing_key: &SigningKey, message: &[u8]) -> Signatur
     signing_key.sign(&hash)
 }
 
-/// Verify a Klever message signature.
+/// Verify a Klever message signature (Ed25519; through the single
+/// dispatch point [`verify_author_signature`]).
 pub fn verify_klever_message(
     verifying_key: &VerifyingKey,
     message: &[u8],
     signature: &Signature,
 ) -> Result<(), CryptoError> {
-    let hash = klever_message_hash(message);
-    verifying_key
-        .verify(&hash, signature)
-        .map_err(|_| CryptoError::InvalidSignature)
+    verify_author_signature(
+        None,
+        verifying_key.as_bytes(),
+        None,
+        AuthorPreimage::KleverMessage(message),
+        &signature.to_bytes(),
+    )
 }
 
 // --- Ogmara Protocol Signing (4.1.3) ---
@@ -94,7 +98,11 @@ pub fn sign_ogmara_message(
     signing_key.sign(&hash)
 }
 
-/// Verify an Ogmara protocol message signature.
+/// Verify an Ogmara protocol message signature (Ed25519; through
+/// [`verify_author_signature`], which the router calls directly with the
+/// envelope's `sig_alg`).
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub fn verify_ogmara_message(
     verifying_key: &VerifyingKey,
     network_id: &str,
@@ -107,9 +115,69 @@ pub fn verify_ogmara_message(
 ) -> Result<(), CryptoError> {
     let signed_bytes =
         ogmara_signed_bytes(network_id, version, msg_type, msg_id, timestamp, payload_bytes);
-    let hash = keccak256(&signed_bytes);
+    verify_author_signature(
+        None,
+        verifying_key.as_bytes(),
+        None,
+        AuthorPreimage::Ogmara(&signed_bytes),
+        &signature.to_bytes(),
+    )
+}
+
+// --- Signature agility (protocol §4.1.7) ---
+
+/// What an account key signed (protocol §4.1.1 / §4.1.3).
+#[derive(Debug, Clone, Copy)]
+pub enum AuthorPreimage<'a> {
+    /// Ogmara protocol format: `Keccak-256(bytes)` is signed, `bytes` being
+    /// [`ogmara_signed_bytes`] (device / built-in wallet keys).
+    Ogmara(&'a [u8]),
+    /// Klever message format: prefix + length + bytes → Keccak-256 (wallet
+    /// `signMessage`: claims, auth headers, wallet-signed envelopes).
+    KleverMessage(&'a [u8]),
+}
+
+/// The single dispatch point for every signature made by an ACCOUNT key — a
+/// wallet (`klv1…`) or a delegated device (`ogd1…`), given as its 32 key
+/// bytes (the decoded address; protocol §4.1.7 rule 3), so admitting an
+/// algorithm later is one change.
+///
+/// Only Ed25519 is admitted: `sig_alg` absent, `signer_pk` absent,
+/// `author_key` is the Ed25519 key, `signature` is 64 bytes. Any
+/// `sig_alg` or `signer_pk` returns [`CryptoError::UnsupportedSigAlg`]
+/// before any signature work. Behaviour for Ed25519 is exactly the per-format
+/// verifiers' (`verify_ogmara_message`, `verify_klever_message`).
+///
+/// The per-format helpers ([`verify_klever_message`], [`verify_auth_header`],
+/// and the test-only `verify_ogmara_message`) are thin Ed25519
+/// wrappers over [`verify_author_signature`], so every claim, auth
+/// header and node-request signature in the node passes this one point;
+/// only the envelope check (`MessageRouter::verify_signature`) carries a
+/// real `sig_alg`. Outside it: records signed by a libp2p node identity
+/// (presence, hot topics — `libp2p::identity::PublicKey::verify`) and the
+/// snapshot manifest (`verify_strict`); their agility follows libp2p.
+pub fn verify_author_signature(
+    sig_alg: Option<u16>,
+    author_key: &[u8; 32],
+    signer_pk: Option<&[u8]>,
+    preimage: AuthorPreimage<'_>,
+    signature: &[u8],
+) -> Result<(), CryptoError> {
+    // Any agility field is "unsupported", never "invalid" (protocol
+    // §4.1.7 rule 1): an older node accepts such bytes, so this must stay a
+    // neutral refusal even if a caller ever reaches here first.
+    if sig_alg.is_some() || signer_pk.is_some() {
+        return Err(CryptoError::UnsupportedSigAlg);
+    }
+    let verifying_key =
+        VerifyingKey::from_bytes(author_key).map_err(|e| CryptoError::InvalidPublicKey(e.to_string()))?;
+    let signature = Signature::from_slice(signature).map_err(|_| CryptoError::InvalidSignature)?;
+    let hash = match preimage {
+        AuthorPreimage::Ogmara(bytes) => keccak256(bytes),
+        AuthorPreimage::KleverMessage(message) => klever_message_hash(message),
+    };
     verifying_key
-        .verify(&hash, signature)
+        .verify(&hash, &signature)
         .map_err(|_| CryptoError::InvalidSignature)
 }
 
@@ -193,9 +261,45 @@ mod tests {
     use super::*;
     use ed25519_dalek::SigningKey;
 
+    /// Two generated keys differ (code audit 3C N6: a constant key would
+    /// pass every other test).
+    #[test]
+    fn generated_keys_differ() {
+        assert_ne!(test_keypair().to_bytes(), test_keypair().to_bytes());
+    }
+
+    /// The single dispatch point (protocol §4.1.7): any `sig_alg` is refused
+    /// before signature work, a stray `signer_pk` is invalid, and Ed25519
+    /// verifies exactly as the per-format helpers do.
+    #[test]
+    fn author_signature_dispatch() {
+        let sk = test_keypair();
+        let key = sk.verifying_key().to_bytes();
+        let msg = b"ogmara-claim:test";
+        let sig = sign_klever_message(&sk, msg).to_bytes();
+        let klever = AuthorPreimage::KleverMessage(msg);
+        assert!(verify_author_signature(None, &key, None, klever, &sig).is_ok());
+        assert!(matches!(
+            verify_author_signature(Some(1), &[0; 32], None, klever, &[]),
+            Err(CryptoError::UnsupportedSigAlg)
+        ));
+        assert!(matches!(
+            verify_author_signature(Some(0), &key, None, klever, &sig),
+            Err(CryptoError::UnsupportedSigAlg)
+        ));
+        assert!(matches!(
+            verify_author_signature(None, &key, Some(&[1; 32]), klever, &sig),
+            Err(CryptoError::UnsupportedSigAlg)
+        ));
+        // The two preimage formats are not interchangeable.
+        assert!(verify_author_signature(None, &key, None, AuthorPreimage::Ogmara(msg), &sig).is_err());
+        let hash_signed = sk.sign(&keccak256(msg)).to_bytes();
+        assert!(verify_author_signature(None, &key, None, AuthorPreimage::Ogmara(msg), &hash_signed).is_ok());
+        assert!(verify_author_signature(None, &key, None, klever, &sig[..63]).is_err());
+    }
+
     fn test_keypair() -> SigningKey {
-        let mut rng = rand::rngs::OsRng;
-        SigningKey::generate(&mut rng)
+        crate::crypto::generate_keypair()
     }
 
     #[test]

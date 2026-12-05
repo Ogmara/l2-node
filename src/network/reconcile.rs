@@ -1747,6 +1747,8 @@ mod edit_delete_ride_along_tests {
             payload: rmp_serde::to_vec_named(&payload).unwrap(),
             signature: vec![],
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         s.put_cf(
             schema::cf::CHANNEL_MSGS,
@@ -1773,6 +1775,8 @@ mod edit_delete_ride_along_tests {
             payload: rmp_serde::to_vec_named(&payload).unwrap(),
             signature: vec![],
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         s.put_cf(
             schema::cf::CHANNEL_EDIT_DELETE_MSGS,
@@ -2034,6 +2038,8 @@ mod edit_delete_ride_along_tests {
             payload: rmp_serde::to_vec_named(&payload).unwrap(),
             signature: vec![],
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         s.put_cf(schema::cf::MESSAGES, &request_id, &rmp_serde::to_vec_named(&env).unwrap()).unwrap();
         s.put_verified_deletion_request(&target, &request_id, "klv1author", ts).unwrap();
@@ -2149,6 +2155,8 @@ mod channel_meta_order_tests {
             payload: Vec::new(),
             signature: vec![],
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         s.put_cf(
             schema::cf::CHANNEL_META_MSGS,
@@ -2242,6 +2250,8 @@ mod channel_bootstrap_envelopes_tests {
             payload: Vec::new(),
             signature: vec![],
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         s.put_cf(
             schema::cf::CHANNEL_META_MSGS,
@@ -2271,6 +2281,8 @@ mod channel_bootstrap_envelopes_tests {
             payload: Vec::new(),
             signature: vec![],
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         s.put_cf(
             schema::cf::CHANNEL_META_MSGS,

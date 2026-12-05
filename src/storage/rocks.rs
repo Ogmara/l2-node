@@ -324,6 +324,18 @@ pub fn key_vault_sync_blob(p: &crate::messages::types::KeyVaultSyncPayload) -> s
     })
 }
 
+/// The inner JSON the node stores for a `KeyVaultSyncV2` (0x3A) payload
+/// (l2-node 0.156.0; see [`settings_sync_blob`]): the payload minus
+/// `updated_at`, which is the row's `ts`.
+pub fn key_vault_v2_blob(p: &crate::messages::types::KeyVaultSyncV2Payload) -> serde_json::Value {
+    serde_json::json!({
+        "header": p.header,
+        "nonce": p.nonce,
+        "encrypted_vault": p.encrypted_vault,
+        "format_version": p.format_version,
+    })
+}
+
 /// The last-write-wins key of a settings / key-vault blob: the client's
 /// cleartext `updated_at`, or the signed envelope timestamp for an older
 /// client that omits it (`0`).
@@ -535,6 +547,13 @@ pub struct Storage {
     /// own clone), so this must be an `Arc` to actually serialize across
     /// them, not a per-clone lock.
     pending_channel_delete_lock: Arc<std::sync::Mutex<()>>,
+    /// Serializes every device enc-key directory operation (l2-node
+    /// 0.156.0, `messages::enc_keys`): the router's Step-5a check, store and
+    /// apply of a `DeviceEncBinding` / `DeviceEncRevoke`, the tombstone
+    /// reaper and the background directory rebuild. On `Storage` (an `Arc`
+    /// shared by every clone) because the API router and the network
+    /// router are separate instances (security audit round 1, finding 1).
+    enc_key_lock: Arc<std::sync::Mutex<()>>,
     /// Serializes `add_channel_member`/`remove_channel_member_and_raise_epoch_floor`
     /// (audit final pre-mainnet W18) — both read-modify-write the SAME
     /// `CHANNELS` row (`member_count`, and for private channels
@@ -610,7 +629,42 @@ pub struct Storage {
     /// atomic so the hot path (every stored message) can skip all work when
     /// it is 0. `Arc` so every clone shares it.
     pending_deletions: Arc<PendingDeletionState>,
+    /// Per-wallet dm-sync revision-2 head outcome of THIS process (l2-node
+    /// 0.156.0, [`DmSyncHeadState`]). Process-local, never persisted; served
+    /// as `dm_sync_head` on a `GET /api/v1/key-vault-v2` 404. `Arc` so every
+    /// clone (API and network service) shares it.
+    dm_sync_head: Arc<std::sync::Mutex<std::collections::HashMap<String, DmSyncHeadState>>>,
 }
+
+/// The dm-sync revision-2 head outcome for one wallet in this process
+/// (l2-node 0.156.0, L2 spec `GET /api/v1/key-vault-v2`). A wallet with no
+/// entry is `unknown` (no dm-sync ran for it here).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DmSyncHeadState {
+    /// A dm-sync for the wallet is running, ended with the head incomplete or
+    /// only v1 backfilled, or no session won. Clients must not treat a 404 as
+    /// proof that no v2 vault exists.
+    Incomplete,
+    /// Every peer of the wallet's fan-out (at least two) delivered a clean
+    /// revision-2 first page, and the winning session (if any) the whole
+    /// head with nothing withheld or unapplied.
+    Complete,
+}
+
+impl DmSyncHeadState {
+    /// The `dm_sync_head` value of the 404 body.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Incomplete => "incomplete",
+            Self::Complete => "complete",
+        }
+    }
+}
+
+/// Bound on [`Storage`]'s dm-sync head map: like `dm_backfill_triggered`, it
+/// is cleared entirely when full. Clearing only turns answers into
+/// `unknown`, which clients treat like `incomplete` (fails closed).
+const MAX_DM_SYNC_HEAD_WALLETS: usize = 100_000;
 
 impl Storage {
     /// Read the node's private key from a RocksDB database using read-only mode.
@@ -769,6 +823,7 @@ impl Storage {
         let storage = Self {
             db: Arc::new(db),
             pending_channel_delete_lock: Arc::new(std::sync::Mutex::new(())),
+            enc_key_lock: Arc::new(std::sync::Mutex::new(())),
             channel_membership_lock: Arc::new(std::sync::Mutex::new(())),
             channel_key_envelope_lock: Arc::new(std::sync::Mutex::new(())),
             social_counters_lock: Arc::new(std::sync::Mutex::new(())),
@@ -777,6 +832,7 @@ impl Storage {
             key_commit_legacy_rows_done: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             lifecycle: Arc::new(super::channel_lifecycle::LifecycleShared::default()),
             pending_deletions: Arc::new(PendingDeletionState::default()),
+            dm_sync_head: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         };
         storage.load_lifecycle_markers();
         let pending = storage.count_pending_deletions();
@@ -992,6 +1048,12 @@ impl Storage {
         self.db
             .merge_cf(&cf, key, value)
             .with_context(|| format!("merging into cf '{}'", cf_name))
+    }
+
+    /// The process-wide enc-key directory lock (see the field doc). Never
+    /// held across an await; storage-only critical sections.
+    pub fn enc_key_lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.enc_key_lock.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// Execute a write batch atomically across multiple column families.
@@ -6021,6 +6083,49 @@ impl Storage {
             .and_then(|raw| read_synced_blob(&raw)))
     }
 
+    /// Store the key vault v2 (0x3A, l2-node 0.156.0) for a user, with
+    /// exactly the [`Self::store_key_vault`] rule.
+    pub fn store_key_vault_v2(
+        &self,
+        wallet_address: &str,
+        ts: u64,
+        origin: Option<SyncedOrigin>,
+        blob: impl FnOnce() -> serde_json::Value,
+    ) -> Result<bool> {
+        self.store_synced_lww(cf::KEY_VAULT_V2, wallet_address, ts, origin, blob)
+    }
+
+    /// The envelope that produced the wallet's current key-vault v2 row.
+    pub fn get_key_vault_v2_origin(&self, wallet_address: &str) -> Result<Option<SyncedOrigin>> {
+        Ok(self
+            .get_cf(cf::KEY_VAULT_V2, wallet_address.as_bytes())?
+            .and_then(|raw| synced_header(&raw))
+            .and_then(|h| h.origin()))
+    }
+
+    /// Get the key vault v2 for a user (inner blob; an account-deletion
+    /// tombstone reads as absent).
+    pub fn get_key_vault_v2(&self, wallet_address: &str) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .get_cf(cf::KEY_VAULT_V2, wallet_address.as_bytes())?
+            .and_then(|raw| read_synced_blob(&raw)))
+    }
+
+    /// This process's dm-sync revision-2 head outcome for `wallet` (l2-node
+    /// 0.156.0); `None` = no dm-sync ran for it here (`unknown`).
+    pub fn dm_sync_head(&self, wallet: &str) -> Option<DmSyncHeadState> {
+        self.dm_sync_head.lock().unwrap_or_else(|p| p.into_inner()).get(wallet).copied()
+    }
+
+    /// Record this process's dm-sync revision-2 head outcome for `wallet`.
+    pub fn set_dm_sync_head(&self, wallet: &str, state: DmSyncHeadState) {
+        let mut map = self.dm_sync_head.lock().unwrap_or_else(|p| p.into_inner());
+        if map.len() >= MAX_DM_SYNC_HEAD_WALLETS && !map.contains_key(wallet) {
+            map.clear();
+        }
+        map.insert(wallet.to_string(), state);
+    }
+
     /// The stored LWW timestamp for a user's key-vault blob (`0` if none / legacy).
     #[cfg(test)]
     pub fn get_key_vault_ts(&self, wallet_address: &str) -> Result<u64> {
@@ -6091,8 +6196,8 @@ impl Storage {
     }
 
     /// Account deletion (`DeletionRequest` `AllUserContent`, l2-node 0.153.0
-    /// round-1 audit W1): replace the wallet's `key_vault` and
-    /// `settings_sync` rows with a TOMBSTONE `{"_sv":1,"ts":<deleted_at>,
+    /// round-1 audit W1): replace the wallet's `key_vault`, `key_vault_v2`
+    /// (l2-node 0.156.0) and `settings_sync` rows with a TOMBSTONE `{"_sv":1,"ts":<deleted_at>,
     /// "env_ts":<deleted_at>,"deleted":true,"blob":null}` instead of
     /// deleting them. Reads see no row (`GET` → 404), dm-sync serves
     /// nothing (no origin), and `store_synced_lww` refuses any vault /
@@ -6108,7 +6213,7 @@ impl Storage {
         })
         .to_string()
         .into_bytes();
-        for c in [cf::KEY_VAULT, cf::SETTINGS_SYNC] {
+        for c in [cf::KEY_VAULT, cf::KEY_VAULT_V2, cf::SETTINGS_SYNC] {
             if let Some(existing) = self.get_cf(c, wallet_address.as_bytes())? {
                 if let Some(h) = synced_header(&existing) {
                     if h.effective_ts(now, synced_max_ahead_ms(c)) > deleted_at {
@@ -7946,6 +8051,8 @@ mod backfill_edit_delete_markers_tests {
                 .unwrap(),
                 signature: vec![],
                 relay_path: vec![],
+                sig_alg: None,
+                signer_pk: None,
             },
         );
 
@@ -8004,6 +8111,8 @@ mod backfill_edit_delete_markers_tests {
                     .unwrap(),
                     signature: vec![],
                     relay_path: vec![],
+                    sig_alg: None,
+                    signer_pk: None,
                 },
             );
         }
@@ -8060,6 +8169,8 @@ mod backfill_edit_delete_markers_tests {
                 .unwrap(),
                 signature: vec![],
                 relay_path: vec![],
+                sig_alg: None,
+                signer_pk: None,
             },
         );
 
@@ -8108,6 +8219,8 @@ mod backfill_edit_delete_markers_tests {
                 .unwrap(),
                 signature: vec![],
                 relay_path: vec![],
+                sig_alg: None,
+                signer_pk: None,
             },
         );
         put_message(
@@ -8129,6 +8242,8 @@ mod backfill_edit_delete_markers_tests {
                 .unwrap(),
                 signature: vec![],
                 relay_path: vec![],
+                sig_alg: None,
+                signer_pk: None,
             },
         );
 
@@ -8157,6 +8272,8 @@ mod backfill_edit_delete_markers_tests {
                 .unwrap(),
                 signature: vec![],
                 relay_path: vec![],
+                sig_alg: None,
+                signer_pk: None,
             },
         );
         put_message(
@@ -8175,6 +8292,8 @@ mod backfill_edit_delete_markers_tests {
                 .unwrap(),
                 signature: vec![],
                 relay_path: vec![],
+                sig_alg: None,
+                signer_pk: None,
             },
         );
 
@@ -8204,6 +8323,8 @@ mod backfill_edit_delete_markers_tests {
                 .unwrap(),
                 signature: vec![],
                 relay_path: vec![],
+                sig_alg: None,
+                signer_pk: None,
             },
         );
 

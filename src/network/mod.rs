@@ -269,6 +269,15 @@ const GOSSIP_RATE_LIMIT_PER_WINDOW: u32 = 50;
 /// ~2x burst across a window boundary) is an acceptable tradeoff at this
 /// generosity of limit.
 const GOSSIP_RATE_WINDOW: Duration = Duration::from_secs(1);
+
+/// Signature-check budget (l2-node 0.156.0, protocol §8.1.6): envelopes of
+/// the post-quantum refusal classes (`router::is_pq_sig_budget_class`) each
+/// cost an Ed25519 check only to end in `Ignore`. Up to this many per
+/// propagating peer per `PQ_SIG_BUDGET_WINDOW` get that treatment; beyond
+/// it they are dropped with `Ignore` WITHOUT the signature check and without
+/// seen-caching. No escalation, no score change.
+const PQ_SIG_BUDGET_PER_WINDOW: u32 = 60;
+const PQ_SIG_BUDGET_WINDOW: Duration = Duration::from_secs(60);
 /// Soft cap on distinct PeerIds tracked by `gossip_rate_limiter` /
 /// `gossip_app_score` between prunes — mirrors `PresenceRateLimiter`'s
 /// `PRESENCE_RATE_LIMITER_SOFT_CAP` defense against a Sybil flood of
@@ -363,6 +372,24 @@ impl GossipRateWindow {
             true
         } else {
             false
+        }
+    }
+}
+
+/// Signature-check budget (l2-node 0.156.0, protocol §8.1.6): `true` while
+/// `peer` is within `PQ_SIG_BUDGET_PER_WINDOW`. While the map is full
+/// (`GOSSIP_RATE_LIMITER_SOFT_CAP` peers) a NEW peer is not inserted and is
+/// treated as over budget, as the gossip rate limiter does.
+fn check_pq_sig_budget(map: &mut HashMap<PeerId, GossipRateWindow>, peer: PeerId) -> bool {
+    let now = Instant::now();
+    match map.get_mut(&peer) {
+        Some(window) => window.check_and_record(now, PQ_SIG_BUDGET_PER_WINDOW, PQ_SIG_BUDGET_WINDOW),
+        None => {
+            if map.len() >= GOSSIP_RATE_LIMITER_SOFT_CAP {
+                return false;
+            }
+            map.insert(peer, GossipRateWindow { window_start: now, count: 1 });
+            true
         }
     }
 }
@@ -786,7 +813,20 @@ pub struct NetworkService {
     dm_sync_cancelled_siblings: HashMap<libp2p::request_response::OutboundRequestId, String>,
     /// Wallets this node has triggered a dm-sync backfill for at least once this
     /// process lifetime — dedups repeated first-seen triggers (per auth).
+    /// Since l2-node 0.156.0 an incomplete revision-2 head clears the mark
+    /// (under `dm_head_backoff`) so a later authentication re-runs it.
     dm_backfill_triggered: HashSet<String>,
+    /// Wallet → its dm-sync fan-out (l2-node 0.156.0, [`DmFanout`]): first
+    /// requests still outstanding, confirmations, veto and the winner's
+    /// state. Decides what `GET /api/v1/key-vault-v2` reports. Removed once
+    /// every first request has ended and the winner (if any) is done
+    /// (`settle_dm_fanout`); while present the wallet is not triggered again.
+    /// Bounded like `dm_backfill_triggered`.
+    dm_sync_fanouts: HashMap<String, DmFanout>,
+    /// Wallet → backoff before an incomplete dm-sync head may re-run
+    /// (l2-node 0.156.0, L2 spec "Revision 2": 10 min doubling to 6 h, reset
+    /// on a complete revision-2 head). Cleared entirely when full.
+    dm_head_backoff: HashMap<String, DmHeadBackoff>,
     /// Wallet → last wallet-signed dm-sync authorization claim received for
     /// it this session (audit W5). Populated by `maybe_trigger_dm_backfill`;
     /// consulted there AND by the pagination-continuation arm of
@@ -937,6 +977,10 @@ pub struct NetworkService {
     /// on this task) — no lock needed, unlike `PresenceRateLimiter`
     /// which is shared with spawned async verifier tasks.
     gossip_rate_limiter: HashMap<PeerId, GossipRateWindow>,
+    /// Per-peer signature-check budget for the post-quantum refusal classes
+    /// (l2-node 0.156.0, `PQ_SIG_BUDGET_PER_WINDOW`). Same soft cap and
+    /// prune tick as `gossip_rate_limiter`.
+    pq_sig_budget: HashMap<PeerId, GossipRateWindow>,
     /// Per-peer application-controlled gossipsub score (P5), driven by
     /// `handle_gossip_message`'s existing `RouteResult` classification
     /// (audit final pre-mainnet W10). Raw tracked value pushed to
@@ -1440,7 +1484,23 @@ struct IdentitySyncPending {
     /// See `ReconcilePending`'s doc comment (audit final pre-mainnet W9).
     pages_fetched: u32,
     consecutive_unproductive_pages: u32,
+    /// Enc-key directory envelopes (0x36 / 0x37) this session APPLIED so far
+    /// (`Accepted`; l2-node 0.156.0, `IDENTITY_SYNC_ENC_ENVELOPE_CAP`).
+    enc_applied: usize,
 }
+
+/// Enc-key directory envelopes one identity-sync session applies (l2-node
+/// 0.156.0, security audit round 1, finding 3): each costs a per-device
+/// directory recompute (~1–2 ms for a wallet at the row cap, on the network
+/// event loop), and sync bypasses the per-wallet rate limit. Only APPLIED
+/// envelopes count (security audit round 2, W1/W2): a responder replaying
+/// copies of one claim gets `Duplicate`s, which cost a signature check, not
+/// an apply, and cannot spend the budget meant for the wallet's real
+/// bindings. Honest wallets have far fewer (≤ 128 rows); the rest of a
+/// hostile wallet's are skipped (counted as dropped). A client re-publishes a
+/// key the directory does not list, so a skipped binding heals through the
+/// live path.
+const IDENTITY_SYNC_ENC_ENVELOPE_CAP: usize = 256;
 
 /// Per-pending-outbound-dm-sync state (offline store-and-forward Phase 2).
 #[derive(Debug, Clone)]
@@ -1450,6 +1510,130 @@ struct DmSyncPending {
     /// See `ReconcilePending`'s doc comment (audit final pre-mainnet W9).
     pages_fetched: u32,
     consecutive_unproductive_pages: u32,
+    /// The head position this request asked for (l2-node 0.156.0).
+    head: dm_sync::HeadAsk,
+    /// Head allowance used so far this session, against
+    /// `dm_sync::DM_HEAD_CAP_V2` (the allowance is per session, not per page).
+    head_used: usize,
+    /// A head page of this session withheld the vault v2
+    /// (`DmSyncResponse::head_withheld`) or carried one that was not
+    /// applied: the head is never reported complete.
+    head_suspect: bool,
+}
+
+/// One wallet's dm-sync fan-out (l2-node 0.156.0): decides what
+/// `GET /api/v1/key-vault-v2` may report. `complete` needs EVERY fan-out
+/// peer (at least [`DM_HEAD_CONFIRMATIONS`]) to have delivered a clean
+/// revision-2 first page (`revision >= 2`, not `head_withheld`, every 0x3A
+/// on it applied) and, if a session won, its head delivered with nothing
+/// withheld or unapplied. A peer that fails, times out, is capped, answers
+/// `auth_failed` or sends anything unclean leaves the fan-out NOT complete:
+/// "no answer" is never "nothing there", so neither one lying peer nor two
+/// peers outvoting — or outlasting — the one that holds the vault can make
+/// it complete (security audit W1/W2, auditor C1, security audit r2 B1).
+#[derive(Debug, Clone, Copy)]
+struct DmFanout {
+    /// First requests sent (one per distinct peer).
+    size: usize,
+    /// First requests (one per peer) whose first page has not arrived and
+    /// that have not failed — the winner's included until its first page,
+    /// cancelled siblings until theirs.
+    outstanding: usize,
+    /// Every first request that ended without a page so far failed with
+    /// `OutboundFailure` or `server_capped`.
+    only_transient: bool,
+    /// Distinct peers whose first page was a clean revision-2 page
+    /// (`revision >= 2`, not `head_withheld`, every 0x3A on it applied).
+    confirmations: usize,
+    /// Some first page (winner's or sibling's) showed the wallet HAS a vault
+    /// v2 that did not land here (`head_withheld`, a 0x3A not applied, an
+    /// oversized page, a sibling that could not be remembered): the outcome
+    /// is `Incomplete` (always re-run), not merely `Unconfirmed` (auditor C1).
+    vetoed: bool,
+    /// Where the winning session stands.
+    winner: DmWinner,
+}
+
+impl DmFanout {
+    /// A fan-out of `peers` first requests, one per distinct peer.
+    fn new(peers: usize) -> Self {
+        DmFanout { size: peers, outstanding: peers, only_transient: true, confirmations: 0, vetoed: false, winner: DmWinner::Racing }
+    }
+}
+
+/// Whether a cached wallet claim is still young enough for a dm-sync
+/// trigger (security audit r2 B2): responders refuse claims older than
+/// `dm_sync::WALLET_AUTH_MAX_AGE_SECS`; one minute of margin covers the
+/// requests in flight and clock skew. Both times in ms.
+fn dm_claim_fresh(claim_ts_ms: u64, now_ms: u64) -> bool {
+    let fresh_ms = dm_sync::WALLET_AUTH_MAX_AGE_SECS.saturating_mul(1000).saturating_sub(60_000);
+    now_ms.abs_diff(claim_ts_ms) <= fresh_ms
+}
+
+/// The winning session of a [`DmFanout`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DmWinner {
+    /// No first page has won yet.
+    Racing,
+    /// A session won and is still paging.
+    Running,
+    /// The winner delivered a clean revision-2 head; `complete` waits for
+    /// the confirmations.
+    HeadDone,
+    /// The outcome is recorded.
+    Decided,
+}
+
+/// The fewest fan-out peers a `complete` head needs, all confirming
+/// (security audit W1): one peer alone never decides.
+const DM_HEAD_CONFIRMATIONS: usize = 2;
+
+/// Backoff before an incomplete dm-sync head may re-run (l2-node 0.156.0).
+#[derive(Debug, Clone, Copy)]
+struct DmHeadBackoff {
+    /// No new dm-sync for the wallet before this time (ms).
+    not_before_ms: u64,
+    /// Consecutive incomplete outcomes.
+    consecutive: u32,
+}
+
+/// The first re-run delay after an incomplete dm-sync head (l2-node 0.156.0).
+const DM_HEAD_BACKOFF_BASE_MS: u64 = 10 * 60_000;
+/// The longest re-run delay after incomplete dm-sync heads.
+const DM_HEAD_BACKOFF_MAX_MS: u64 = 6 * 3_600_000;
+/// Bound on `NetworkService::dm_head_backoff` / `dm_sync_fanouts`, cleared
+/// entirely when reached (like `dm_backfill_triggered`). Clearing the
+/// backoff fails open (extra dm-sync load only); clearing the fan-outs drops
+/// those in flight: a winner still paging records its outcome anyway, a
+/// fan-out with no winner yet records nothing and its wallet stays
+/// `incomplete`, not re-run until the process restarts — fails closed (code
+/// audit N6).
+/// Either needs on the order of 100,000 wallets.
+const MAX_DM_HEAD_WALLETS: usize = 100_000;
+
+/// The re-run delay after `consecutive` incomplete dm-sync heads: 10 min,
+/// doubling, capped at 6 h.
+fn dm_head_backoff_ms(consecutive: u32) -> u64 {
+    let doublings = consecutive.saturating_sub(1).min(16);
+    DM_HEAD_BACKOFF_BASE_MS.saturating_mul(1u64 << doublings).min(DM_HEAD_BACKOFF_MAX_MS)
+}
+
+/// How a wallet's dm-sync ended for the head (l2-node 0.156.0, L2 spec
+/// "Session outcome and re-run").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DmHeadOutcome {
+    /// The winning session completed a revision-2 head.
+    Complete,
+    /// The winning session completed the head with a revision ≤ 1 responder.
+    V1Only,
+    /// The winning session ended before the head was complete.
+    Incomplete,
+    /// No session won. `retry` when every request failed transiently.
+    NoWinner { retry: bool },
+    /// No veto, but not every fan-out peer (at least
+    /// [`DM_HEAD_CONFIRMATIONS`]) confirmed — after a winner's clean head or
+    /// with no winner but some clean empty revision-2 answer.
+    Unconfirmed,
 }
 
 /// Lifecycle rows read per backstop page (`NetworkService::
@@ -1880,6 +2064,8 @@ mod envelope_targets_channel_tests {
             payload: rmp_serde::to_vec_named(&payload).unwrap(),
             signature: vec![0u8; 64],
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         rmp_serde::to_vec_named(&envelope).unwrap()
     }
@@ -1932,6 +2118,8 @@ mod envelope_targets_channel_tests {
             payload: rmp_serde::to_vec_named(&payload).unwrap(),
             signature: vec![0u8; 64],
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         let env_bytes = rmp_serde::to_vec_named(&envelope).unwrap();
         assert!(envelope_targets_channel(&env_bytes, 7));
@@ -1984,6 +2172,8 @@ mod envelope_targets_channel_tests {
             payload: rmp_serde::to_vec(&payload).unwrap(),
             signature: vec![0u8; 64],
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         let env_bytes = rmp_serde::to_vec_named(&envelope).unwrap();
         assert!(
@@ -2027,6 +2217,8 @@ mod envelope_targets_channel_tests {
             payload: rmp_serde::to_vec(&payload).unwrap(),
             signature: vec![0u8; 64],
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         let env_bytes = rmp_serde::to_vec_named(&envelope).unwrap();
         assert!(envelope_targets_channel(&env_bytes, 42));
@@ -2104,6 +2296,8 @@ mod envelope_targets_channel_tests {
             payload: payload_bytes,
             signature: vec![0u8; 64],
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         rmp_serde::to_vec_named(&envelope).unwrap()
     }
@@ -2192,6 +2386,15 @@ fn envelope_targets_scope(env_bytes: &[u8], scopes: u8) -> bool {
         Err(_) => return false,
     };
     identity_sync::type_in_scopes(envelope.msg_type_u8(), scopes)
+}
+
+/// `true` for a `DeviceEncBinding` / `DeviceEncRevoke` envelope (l2-node
+/// 0.156.0, `IDENTITY_SYNC_ENC_ENVELOPE_CAP`). Reads only the type.
+fn is_enc_key_envelope(env_bytes: &[u8]) -> bool {
+    use crate::messages::envelope::Envelope;
+    use crate::messages::types::MessageType;
+    rmp_serde::from_slice::<Envelope>(env_bytes)
+        .is_ok_and(|e| matches!(e.msg_type, MessageType::DeviceEncBinding | MessageType::DeviceEncRevoke))
 }
 
 /// Which backfill a `DeletionRequest` arrived through (l2-node 0.151.0,
@@ -2353,12 +2556,18 @@ fn now_ms() -> u64 {
 /// 0.153.0). Each dm-sync trigger cancels at most `FANOUT - 1` siblings and
 /// every entry is removed when its response or failure arrives; the bound
 /// only matters if responses never come. When full, new siblings are simply
-/// not remembered (their responses are ignored, as before 0.153.0).
+/// not remembered (their responses are ignored, as before 0.153.0); since
+/// 0.156.0 such a sibling ends in its fan-out at once as a veto, so the
+/// fan-out still settles (`incomplete`, re-run).
 const MAX_DM_SYNC_CANCELLED_SIBLINGS: usize = 10_000;
 
 /// What applying one dm-sync page did (l2-node 0.153.0).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DmSyncTally {
+    /// Envelopes of a head type (`dm_sync::is_dm_sync_head_type`) on the
+    /// page, whatever happened to them (l2-node 0.156.0): counted against
+    /// the session's head allowance.
+    pub head: usize,
     /// `Accepted` (or `Duplicate`) by the router — the session's progress.
     pub admitted: usize,
     /// Refused before routing as foreign / undecodable (taint), or a
@@ -2369,6 +2578,10 @@ pub(crate) struct DmSyncTally {
     /// revision-1 type, a neutral deletion request): neither progress nor a
     /// fault.
     pub neutral: usize,
+    /// `KeyVaultSyncV2` (0x3A) envelopes on the page that were NOT admitted
+    /// (neutral, dropped or refused; l2-node 0.156.0). A head carrying one
+    /// is never reported complete: the vault exists but did not land here.
+    pub vault_v2_unapplied: usize,
 }
 
 /// Validate and apply one dm-sync page for `wallet` (Phase 2; factored out
@@ -2393,63 +2606,87 @@ pub(crate) fn tally_dm_sync_envelopes(
     peer: &PeerId,
 ) -> DmSyncTally {
     use crate::messages::envelope::Envelope;
+    use crate::messages::types::MessageType;
     let mut t = DmSyncTally::default();
     for env_bytes in envelopes {
         let msg_type = rmp_serde::from_slice::<Envelope>(&env_bytes).ok().map(|e| e.msg_type);
-        if head_only && !msg_type.is_some_and(|m| dm_sync::is_dm_sync_head_type(m as u8)) {
+        let is_head = msg_type.is_some_and(|m| dm_sync::is_dm_sync_head_type(m as u8));
+        if is_head {
+            t.head += 1;
+        }
+        if head_only && !is_head {
             continue;
         }
-        match dm_sync::dm_envelope_fit(storage, wallet, &env_bytes) {
-            dm_sync::DmSyncFit::Fits => {}
-            dm_sync::DmSyncFit::Neutral => {
-                t.neutral += 1;
-                continue;
-            }
-            dm_sync::DmSyncFit::Foreign => {
-                if msg_type.is_some_and(|m| dm_sync::is_dm_sync_v1_type(m as u8)) {
-                    warn!(peer = %peer, msg_type = ?msg_type, "dm-sync: envelope outside the requested wallet's scope dropped");
-                }
-                t.dropped += 1;
-                continue;
-            }
-        }
-        let is_deletion = is_deletion_request(&env_bytes);
-        match deletion_request_fit(storage, &env_bytes, DeletionScope::Dm, deletion_min_ts) {
-            DeletionFit::Fits => {}
-            DeletionFit::Neutral => {
-                t.neutral += 1;
-                continue;
-            }
-            DeletionFit::Malformed => {
-                warn!(peer = %peer, "dm-sync: malformed deletion request dropped");
-                t.dropped += 1;
-                continue;
-            }
-        }
-        match router.process_synced_message(&env_bytes) {
-            // Pending-only / policy-refused DeletionRequest:
-            // neither progress nor a fault (W1/W4); an Invalid
-            // one is warned below.
-            RouteResult::Accepted { .. } if is_deletion && pending_only_deletion(storage, &env_bytes) => t.neutral += 1,
-            RouteResult::Rejected(_) if is_deletion => t.neutral += 1,
-            RouteResult::Accepted { .. } | RouteResult::Duplicate => t.admitted += 1,
-            // G4 (l2-node 0.153.0, round-1 audit N1): only the refusals an
-            // honest responder can cause on a fresh node are neutral (see
-            // `dm_sync::is_neutral_dm_sync_refusal`); every other warns.
-            RouteResult::Rejected(reason) if dm_sync::is_neutral_dm_sync_refusal(storage, &env_bytes, &reason) => {
-                debug!(peer = %peer, msg_type = ?msg_type, reason = %reason, "dm-sync: envelope refused by router (neutral)");
-                t.neutral += 1;
-            }
-            RouteResult::Rejected(reason) | RouteResult::Invalid(reason) => {
-                warn!(peer = %peer, reason = %reason, "dm-sync: envelope rejected by router");
-            }
-            // Key-epoch arbitration loss (0.143.0): a sync-path rejection
-            // (channel scope only — dm-sync carries DM scope).
-            RouteResult::KeyConflict(_) => {}
-            RouteResult::PowRequired { .. } => {}
+        let admitted_before = t.admitted;
+        tally_one_dm_sync_envelope(router, storage, wallet, &env_bytes, msg_type, deletion_min_ts, peer, &mut t);
+        if msg_type == Some(MessageType::KeyVaultSyncV2) && t.admitted == admitted_before {
+            t.vault_v2_unapplied += 1;
         }
     }
     t
+}
+
+/// One envelope of [`tally_dm_sync_envelopes`].
+#[allow(clippy::too_many_arguments)]
+fn tally_one_dm_sync_envelope(
+    router: &MessageRouter,
+    storage: &Storage,
+    wallet: &str,
+    env_bytes: &[u8],
+    msg_type: Option<crate::messages::types::MessageType>,
+    deletion_min_ts: u64,
+    peer: &PeerId,
+    t: &mut DmSyncTally,
+) {
+    match dm_sync::dm_envelope_fit(storage, wallet, env_bytes) {
+        dm_sync::DmSyncFit::Fits => {}
+        dm_sync::DmSyncFit::Neutral => {
+            t.neutral += 1;
+            return;
+        }
+        dm_sync::DmSyncFit::Foreign => {
+            if msg_type.is_some_and(|m| dm_sync::is_dm_sync_v1_type(m as u8)) {
+                warn!(peer = %peer, msg_type = ?msg_type, "dm-sync: envelope outside the requested wallet's scope dropped");
+            }
+            t.dropped += 1;
+            return;
+        }
+    }
+    let is_deletion = is_deletion_request(env_bytes);
+    match deletion_request_fit(storage, env_bytes, DeletionScope::Dm, deletion_min_ts) {
+        DeletionFit::Fits => {}
+        DeletionFit::Neutral => {
+            t.neutral += 1;
+            return;
+        }
+        DeletionFit::Malformed => {
+            warn!(peer = %peer, "dm-sync: malformed deletion request dropped");
+            t.dropped += 1;
+            return;
+        }
+    }
+    match router.process_synced_message(env_bytes) {
+        // Pending-only / policy-refused DeletionRequest:
+        // neither progress nor a fault (W1/W4); an Invalid
+        // one is warned below.
+        RouteResult::Accepted { .. } if is_deletion && pending_only_deletion(storage, env_bytes) => t.neutral += 1,
+        RouteResult::Rejected(_) if is_deletion => t.neutral += 1,
+        RouteResult::Accepted { .. } | RouteResult::Duplicate => t.admitted += 1,
+        // G4 (l2-node 0.153.0, round-1 audit N1): only the refusals an
+        // honest responder can cause on a fresh node are neutral (see
+        // `dm_sync::is_neutral_dm_sync_refusal`); every other warns.
+        RouteResult::Rejected(reason) if dm_sync::is_neutral_dm_sync_refusal(storage, env_bytes, &reason) => {
+            debug!(peer = %peer, msg_type = ?msg_type, reason = %reason, "dm-sync: envelope refused by router (neutral)");
+            t.neutral += 1;
+        }
+        RouteResult::Rejected(reason) | RouteResult::Invalid(reason) => {
+            warn!(peer = %peer, reason = %reason, "dm-sync: envelope rejected by router");
+        }
+        // Key-epoch arbitration loss (0.143.0): a sync-path rejection
+        // (channel scope only — dm-sync carries DM scope).
+        RouteResult::KeyConflict(_) => {}
+        RouteResult::PowRequired { .. } => {}
+    }
 }
 
 /// How often `NetworkService` refreshes the shared `MeshStatsSnapshot`.
@@ -2889,6 +3126,8 @@ impl NetworkService {
             pending_dm_sync_requests: HashMap::new(),
             dm_sync_cancelled_siblings: HashMap::new(),
             dm_backfill_triggered: HashSet::new(),
+            dm_sync_fanouts: HashMap::new(),
+            dm_head_backoff: HashMap::new(),
             wallet_claims: HashMap::new(),
             local_dm_users_seen: HashMap::new(),
             private_channel_sync_config,
@@ -2924,6 +3163,7 @@ impl NetworkService {
             // ≤64 concurrent presence-record Ed25519 verifies (audit W5).
             presence_verify_sem: Arc::new(tokio::sync::Semaphore::new(64)),
             gossip_rate_limiter: HashMap::new(),
+            pq_sig_budget: HashMap::new(),
             gossip_app_score: HashMap::new(),
             peer_directions: HashMap::new(),
         })
@@ -5046,6 +5286,7 @@ impl NetworkService {
             cursor: None,
             overlap_digest: Vec::new(),
             round: 0,
+            revision: identity_sync::IDENTITY_SYNC_REVISION,
         };
         // Bound the pending-request map (audit MEDIUM-1, mirrors
         // `handle_snapshot_client_command`'s MAX_PENDING_SNAPSHOT_REQUESTS
@@ -5081,6 +5322,7 @@ impl NetworkService {
                     scopes,
                     pages_fetched: 0,
                     consecutive_unproductive_pages: 0,
+                    enc_applied: 0,
                 },
             );
         }
@@ -5187,6 +5429,7 @@ impl NetworkService {
                 let env_count = response.envelopes.len();
                 let mut admitted = 0usize;
                 let mut dropped = 0usize;
+                let mut enc_applied = pending.enc_applied;
                 // Security-audit follow-up on W9: a malicious responder isn't
                 // bound by `identity_sync::MAX_ENVELOPES_PER_RESPONSE` — it
                 // can pack a raw wire response with far more envelopes (up to
@@ -5213,8 +5456,27 @@ impl NetworkService {
                             dropped += 1;
                             continue;
                         }
+                        let is_enc = is_enc_key_envelope(&env_bytes);
+                        if is_enc && enc_applied >= IDENTITY_SYNC_ENC_ENVELOPE_CAP {
+                            dropped += 1;
+                            continue;
+                        }
                         match self.router.process_synced_message(&env_bytes) {
-                            RouteResult::Accepted { .. } | RouteResult::Duplicate => admitted += 1,
+                            RouteResult::Accepted { .. } => {
+                                admitted += 1;
+                                enc_applied += usize::from(is_enc);
+                            }
+                            RouteResult::Duplicate => admitted += 1,
+                            // l2-node 0.156.0: a re-binding of a revoked key, or an
+                            // algorithm a newer node knows, is an HONEST peer's
+                            // envelope this node refuses by policy — progress for
+                            // the session (pre-0.156 clients re-published revoked
+                            // keys on every start; a wallet's run of those must not
+                            // end the session before its later bindings arrive).
+                            RouteResult::Rejected(ref reason) if crate::messages::router::is_enc_neutral_refusal(reason) => {
+                                admitted += 1;
+                                debug!(peer = %peer, wallet = %pending.wallet, reason = %reason, "identity-sync: envelope refused by policy (neutral)");
+                            }
                             RouteResult::Rejected(reason) | RouteResult::Invalid(reason) => {
                                 warn!(peer = %peer, wallet = %pending.wallet, reason = %reason, "identity-sync: envelope rejected by router");
                             }
@@ -5250,6 +5512,7 @@ impl NetworkService {
                             cursor: Some(cursor),
                             overlap_digest: Vec::new(),
                             round: 0,
+                            revision: identity_sync::IDENTITY_SYNC_REVISION,
                         };
                         let next_id = self
                             .swarm
@@ -5264,6 +5527,7 @@ impl NetworkService {
                                 scopes: pending.scopes,
                                 pages_fetched,
                                 consecutive_unproductive_pages,
+                                enc_applied,
                             },
                         );
                     }
@@ -5612,8 +5876,21 @@ impl NetworkService {
     /// request is node-signed + host-bound to its responder (`dm_sync::sign_request`),
     /// AND (audit W5) carries a wallet-signed claim proving the wallet itself
     /// authorized THIS node — without one, no responder will serve anything.
+    ///
+    /// l2-node 0.156.0 (dm-sync revision 2): peers whose identify agent is
+    /// 0.156+ are preferred, the wallet's head status reads `incomplete` while
+    /// the fan-out runs, and a wallet in `dm_head_backoff` is not re-run
+    /// before its backoff ends (`record_dm_head_outcome`).
     fn maybe_trigger_dm_backfill(&mut self, wallet: &str, wallet_claim: Option<dm_sync::WalletAuthClaim>) {
         if self.dm_backfill_triggered.contains(wallet) {
+            return;
+        }
+        if self.dm_head_backoff.get(wallet).is_some_and(|b| b.not_before_ms > now_ms()) {
+            return;
+        }
+        // A fan-out for the wallet still in flight (its mark was lost to the
+        // bulk clear): a second one would share its counters (auditor N1).
+        if self.dm_sync_fanouts.contains_key(wallet) {
             return;
         }
         // W5: resolve the freshest available wallet-signed authorization —
@@ -5624,6 +5901,12 @@ impl NetworkService {
         let Some(claim) = wallet_claim.or_else(|| self.wallet_claims.get(wallet).cloned()) else {
             return;
         };
+        // A claim responders would refuse as stale makes every honest peer
+        // answer `auth_failed` (security audit r2 B2): wait for a fresh one,
+        // leaving the wallet unmarked.
+        if !dm_claim_fresh(claim.timestamp, now_ms()) {
+            return;
+        }
 
         let mut candidates: Vec<PeerId> = self.swarm.connected_peers().copied().collect();
         if candidates.is_empty() {
@@ -5631,7 +5914,15 @@ impl NetworkService {
         }
         use rand::seq::SliceRandom;
         candidates.shuffle(&mut rand::thread_rng());
-        candidates.truncate(dm_sync::FANOUT);
+        // One slot always goes to a peer picked uniformly at random, so peers
+        // that merely CLAIM a 0.156+ agent cannot fill the whole fan-out
+        // (security audit W1); the other slots prefer revision-2 responders
+        // (stable sort keeps the shuffle within each group).
+        let random_pick = candidates.pop();
+        let preferred = self.revision_2_peers();
+        candidates.sort_by_key(|p| !preferred.contains(p));
+        candidates.truncate(dm_sync::FANOUT - 1);
+        candidates.extend(random_pick);
 
         let max_age_secs = if self.dm_config.backfill_max_age_days == 0 {
             u64::MAX
@@ -5658,6 +5949,7 @@ impl NetworkService {
         }
         self.wallet_claims.insert(wallet.to_string(), claim.clone());
 
+        let fanout = candidates.len();
         for peer in candidates {
             let request = dm_sync::sign_request(
                 &self.signing_key,
@@ -5681,17 +5973,406 @@ impl NetworkService {
                     wallet: wallet.to_string(),
                     pages_fetched: 0,
                     consecutive_unproductive_pages: 0,
+                    head: dm_sync::HeadAsk::First,
+                    head_used: 0,
+                    head_suspect: false,
                 },
             );
         }
+        if self.dm_sync_fanouts.len() >= MAX_DM_HEAD_WALLETS {
+            self.dm_sync_fanouts.clear();
+        }
+        self.dm_sync_fanouts.insert(wallet.to_string(), DmFanout::new(fanout));
+        self.storage.set_dm_sync_head(wallet, crate::storage::rocks::DmSyncHeadState::Incomplete);
         // Mark triggered even if all requests ultimately fail — re-auth retries
         // are unnecessary noise; live gossip fills the gap once subscribed.
+        // Since l2-node 0.156.0 an incomplete head clears the mark again
+        // (`record_dm_head_outcome`), subject to `dm_head_backoff`.
         // Bound the set (mirrors `identity_sync_triggered`); clearing only causes
         // a one-time redundant backfill later, which self-dedups via gossip.
         if self.dm_backfill_triggered.len() >= 100_000 {
             self.dm_backfill_triggered.clear();
         }
         self.dm_backfill_triggered.insert(wallet.to_string());
+    }
+
+    /// Connected peers whose identify agent is `ogmara-node/0.156.0` or newer
+    /// (`dm_sync::agent_speaks_revision_2`; self-reported, l2-node 0.156.0).
+    fn revision_2_peers(&self) -> HashSet<PeerId> {
+        let Ok(peers) = self.connected_peers.read() else {
+            return HashSet::new();
+        };
+        peers
+            .values()
+            .filter(|info| dm_sync::agent_speaks_revision_2(&info.agent_version))
+            .filter_map(|info| info.peer_id.parse::<PeerId>().ok())
+            .collect()
+    }
+
+    /// Record how a wallet's dm-sync ended for the revision-2 head (l2-node
+    /// 0.156.0, L2 spec "Session outcome and re-run"): the head status that
+    /// `GET /api/v1/key-vault-v2` reports, and whether the trigger mark is
+    /// cleared (under `dm_head_backoff`) so the wallet's next authentication
+    /// re-runs the backfill. A complete revision-2 head keeps the mark and
+    /// resets the backoff; a v1-only one is re-run only while a 0.156+ peer
+    /// is connected, an unconfirmed one only while at least
+    /// [`DM_HEAD_CONFIRMATIONS`] are; an incomplete one, or a fan-out whose
+    /// every request failed transiently, is re-run.
+    fn record_dm_head_outcome(&mut self, wallet: &str, outcome: DmHeadOutcome) {
+        use crate::storage::rocks::DmSyncHeadState;
+        let state = if outcome == DmHeadOutcome::Complete {
+            DmSyncHeadState::Complete
+        } else {
+            DmSyncHeadState::Incomplete
+        };
+        self.storage.set_dm_sync_head(wallet, state);
+        let rerun = match outcome {
+            DmHeadOutcome::Complete => {
+                self.dm_head_backoff.remove(wallet);
+                false
+            }
+            DmHeadOutcome::V1Only => !self.revision_2_peers().is_empty(),
+            DmHeadOutcome::Unconfirmed => self.revision_2_peers().len() >= DM_HEAD_CONFIRMATIONS,
+            DmHeadOutcome::Incomplete => true,
+            DmHeadOutcome::NoWinner { retry } => retry,
+        };
+        if !rerun {
+            return;
+        }
+        self.dm_backfill_triggered.remove(wallet);
+        if self.dm_head_backoff.len() >= MAX_DM_HEAD_WALLETS && !self.dm_head_backoff.contains_key(wallet) {
+            self.dm_head_backoff.clear();
+        }
+        let consecutive = self.dm_head_backoff.get(wallet).map_or(0, |b| b.consecutive).saturating_add(1);
+        let not_before_ms = now_ms().saturating_add(dm_head_backoff_ms(consecutive));
+        self.dm_head_backoff.insert(wallet.to_string(), DmHeadBackoff { not_before_ms, consecutive });
+        debug!(%wallet, ?outcome, consecutive, "dm-sync: head not complete; re-run after backoff");
+    }
+
+    /// A dm-sync request ended without delivering a usable page (l2-node
+    /// 0.156.0). A fan-out's FIRST request counts toward the "no winner"
+    /// outcome (`transient` = `OutboundFailure` / `server_capped`); a
+    /// continuation of the winning session ends it, so a head still open is
+    /// incomplete.
+    fn dm_sync_request_ended(&mut self, pending: &DmSyncPending, transient: bool) {
+        if pending.pages_fetched > 0 {
+            if pending.head != dm_sync::HeadAsk::Done {
+                self.finish_dm_session(&pending.wallet, DmHeadOutcome::Incomplete);
+            }
+            return;
+        }
+        if let Some(fanout) = self.dm_sync_fanouts.get_mut(&pending.wallet) {
+            fanout.outstanding = fanout.outstanding.saturating_sub(1);
+            fanout.only_transient &= transient;
+        }
+        self.settle_dm_fanout(&pending.wallet);
+    }
+
+    /// A fan-out first request ended without a usable page because it was
+    /// cancelled and then failed, was refused (`auth_failed` /
+    /// `server_capped`), or could not be remembered as a cancelled sibling
+    /// (`vetoes`: then nothing will ever say what that peer holds, so the
+    /// fan-out must not report `complete`).
+    fn dm_sibling_ended(&mut self, wallet: &str, vetoes: bool) {
+        if let Some(fanout) = self.dm_sync_fanouts.get_mut(wallet) {
+            fanout.outstanding = fanout.outstanding.saturating_sub(1);
+            fanout.vetoed |= vetoes;
+        }
+        self.settle_dm_fanout(wallet);
+    }
+
+    /// A fan-out first request's page arrived (the winner's, a cancelled
+    /// sibling's, or an empty final one): `confirms` = a clean revision-2
+    /// page (`revision >= 2`, not `head_withheld`, every 0x3A on it
+    /// applied); `vetoes` = it set `head_withheld` or carried a 0x3A that was
+    /// not applied — evidence the wallet has a vault v2 this node lacks.
+    fn dm_first_page_seen(&mut self, wallet: &str, confirms: bool, vetoes: bool) {
+        if let Some(fanout) = self.dm_sync_fanouts.get_mut(wallet) {
+            fanout.outstanding = fanout.outstanding.saturating_sub(1);
+            fanout.only_transient = false;
+            fanout.confirmations += usize::from(confirms);
+            fanout.vetoed |= vetoes;
+        }
+        self.settle_dm_fanout(wallet);
+    }
+
+    /// The winning session of `wallet`'s fan-out ended with `outcome`
+    /// (l2-node 0.156.0). `Complete` is only a claim here: it is recorded
+    /// once every fan-out peer has confirmed it (`settle_dm_fanout`);
+    /// without a fan-out entry (a cleared map) it falls
+    /// back to `Unconfirmed`. Any other outcome is recorded at once.
+    fn finish_dm_session(&mut self, wallet: &str, outcome: DmHeadOutcome) {
+        let Some(fanout) = self.dm_sync_fanouts.get_mut(wallet) else {
+            let outcome = if outcome == DmHeadOutcome::Complete { DmHeadOutcome::Unconfirmed } else { outcome };
+            self.record_dm_head_outcome(wallet, outcome);
+            return;
+        };
+        if outcome == DmHeadOutcome::Complete {
+            fanout.winner = DmWinner::HeadDone;
+        } else {
+            fanout.winner = DmWinner::Decided;
+            self.record_dm_head_outcome(wallet, outcome);
+        }
+        self.settle_dm_fanout(wallet);
+    }
+
+    /// Record a fan-out's outcome once every first request has ended
+    /// (l2-node 0.156.0; nothing is reported earlier, so a slow peer's page
+    /// can still count, auditor C1/W1): a vetoed fan-out is `Incomplete`; a
+    /// winner's clean head is `Complete` when every peer (at least
+    /// [`DM_HEAD_CONFIRMATIONS`]) confirmed, else `Unconfirmed`; with no
+    /// winner, all peers answering with a clean empty revision-2 page is
+    /// `Complete` too (none has anything for the wallet, code audit W2), at
+    /// least one such answer `Unconfirmed`, none `NoWinner`.
+    fn settle_dm_fanout(&mut self, wallet: &str) {
+        let Some(f) = self.dm_sync_fanouts.get(wallet).copied() else {
+            return;
+        };
+        if f.outstanding > 0 {
+            return;
+        }
+        // Every peer confirmed: any first request that ended without a clean
+        // page leaves the fan-out unconfirmed (security audit r2 B1).
+        let confirmed = f.size >= DM_HEAD_CONFIRMATIONS && f.confirmations >= f.size;
+        let outcome = match f.winner {
+            // The winning session is still paging; it settles when it ends.
+            DmWinner::Running => return,
+            DmWinner::Decided => {
+                self.dm_sync_fanouts.remove(wallet);
+                return;
+            }
+            DmWinner::HeadDone | DmWinner::Racing if f.vetoed => DmHeadOutcome::Incomplete,
+            DmWinner::HeadDone if confirmed => DmHeadOutcome::Complete,
+            DmWinner::HeadDone => DmHeadOutcome::Unconfirmed,
+            DmWinner::Racing if confirmed => DmHeadOutcome::Complete,
+            // One clean revision-2 "nothing here" is the same evidence as an
+            // unconfirmed winner, and re-runs the same way (code audit r2 N2).
+            DmWinner::Racing if f.confirmations > 0 => DmHeadOutcome::Unconfirmed,
+            DmWinner::Racing => DmHeadOutcome::NoWinner { retry: f.only_transient },
+        };
+        self.dm_sync_fanouts.remove(wallet);
+        self.record_dm_head_outcome(wallet, outcome);
+    }
+
+    /// A cancelled fan-out sibling's first page (l2-node 0.153.0): apply
+    /// only its order-independent head envelopes (delegation, vaults,
+    /// settings, DM keys), no paging. Since 0.156.0 it counts toward the
+    /// fan-out as a confirming peer when it is a clean revision-2 page; it
+    /// never decides the head outcome itself.
+    fn on_dm_sync_sibling_page(&mut self, peer: &PeerId, wallet: &str, response: dm_sync::DmSyncResponse) {
+        if response.auth_failed || response.server_capped {
+            self.dm_sibling_ended(wallet, false);
+            return;
+        }
+        let mut confirms = false;
+        let mut vetoes = response.head_withheld;
+        if response.envelopes.len() <= dm_sync::max_page_envelopes(dm_sync::DM_HEAD_CAP_V2, !response.has_more) {
+            let clean = response.revision >= dm_sync::DM_SYNC_REVISION_2 && !response.head_withheld;
+            let t = tally_dm_sync_envelopes(&self.router, &self.storage, wallet, response.envelopes, 0, true, peer);
+            confirms = clean && t.vault_v2_unapplied == 0;
+            vetoes |= t.vault_v2_unapplied > 0;
+            debug!(peer = %peer, admitted = t.admitted, dropped = t.dropped, "dm-sync: applied a cancelled sibling's head envelopes");
+        } else {
+            // Oversized: refused unread, like an oversized first page — a veto.
+            vetoes = true;
+        }
+        self.dm_first_page_seen(wallet, confirms, vetoes);
+    }
+
+    /// Validate and apply one page of a wallet's dm-sync session (Phase 2;
+    /// split out of `handle_dm_sync_event` in l2-node 0.156.0) and decide
+    /// how the session goes on. Returns the cursor and state of the next
+    /// request, or `None` when the session ends. A fan-out's first page
+    /// that is not refused (`auth_failed` / `server_capped` / over the page
+    /// bound) and not empty and final wins the race and cancels the
+    /// siblings.
+    ///
+    /// Revision-2 head (l2-node 0.156.0): the head allowance is per
+    /// SESSION, granted only to pages that may carry head units, and every
+    /// envelope beyond a page's own bound uses it up (security audit N1); a
+    /// refused head page or a head cursor that does not strictly advance
+    /// ends the session with the head incomplete — following it would skip
+    /// units; a complete head counts as `Complete` only when no head page
+    /// withheld the vault v2 or carried one that was not applied
+    /// (`head_suspect`), and then only once confirmed (`finish_dm_session`).
+    fn on_dm_sync_page(
+        &mut self,
+        peer: PeerId,
+        pending: DmSyncPending,
+        response: dm_sync::DmSyncResponse,
+    ) -> Option<(dm_sync::DmCursor, DmSyncPending)> {
+        if response.auth_failed {
+            // Our own request was rejected — a bug or clock skew. Don't
+            // hammer; live gossip still covers newly-arriving DMs.
+            warn!(peer = %peer, wallet = %pending.wallet, "dm-sync: responder rejected our auth");
+            self.dm_sync_request_ended(&pending, false);
+            return None;
+        }
+        if response.server_capped {
+            self.dm_sync_request_ended(&pending, true);
+            return None;
+        }
+        let first = pending.pages_fetched == 0;
+        // An empty final FIRST page does not win the race (the peer has
+        // nothing for this wallet) but confirms when it is a clean
+        // revision-2 page; an empty final continuation is the normal end of
+        // the winning session, handled below.
+        if first && response.envelopes.is_empty() && !response.has_more {
+            let confirms = response.revision >= dm_sync::DM_SYNC_REVISION_2 && !response.head_withheld;
+            self.dm_first_page_seen(&pending.wallet, confirms, response.head_withheld);
+            return None;
+        }
+        let head_open = pending.head != dm_sync::HeadAsk::Done;
+        let base_bound = dm_sync::max_page_envelopes(0, !response.has_more);
+        let head_allowance = if head_open { dm_sync::DM_HEAD_CAP_V2.saturating_sub(pending.head_used) } else { 0 };
+        let count = response.envelopes.len();
+        let refused = count > base_bound + head_allowance;
+        // An oversized FIRST page does not win the race either (auditor N4):
+        // a fast hostile peer must not cancel the honest siblings.
+        if first && refused {
+            // A veto, not a "peer had nothing": the fan-out then ends
+            // `incomplete` and re-runs under the backoff (code audit r2 W1).
+            warn!(peer = %peer, wallet = %pending.wallet, received = count, "dm-sync: oversized first page refused");
+            self.dm_sibling_ended(&pending.wallet, true);
+            return None;
+        }
+        let wallet = pending.wallet.clone();
+        if first {
+            // Race-winner: cancel sibling requests for this wallet to
+            // others. Their first pages still arrive (l2-node 0.153.0):
+            // remember them so their head envelopes are applied too.
+            if let Some(fanout) = self.dm_sync_fanouts.get_mut(&wallet) {
+                if fanout.winner == DmWinner::Racing {
+                    fanout.winner = DmWinner::Running;
+                }
+            }
+            let cancelled: Vec<libp2p::request_response::OutboundRequestId> = self
+                .pending_dm_sync_requests
+                .iter()
+                .filter(|(_, p)| p.peer_id != peer && p.wallet == wallet)
+                .map(|(id, _)| *id)
+                .collect();
+            for id in cancelled {
+                if let Some(p) = self.pending_dm_sync_requests.remove(&id) {
+                    // Only a session's first request can be cancelled
+                    // (continuations are sent after the race is decided).
+                    if p.pages_fetched == 0 {
+                        if self.dm_sync_cancelled_siblings.len() < MAX_DM_SYNC_CANCELLED_SIBLINGS {
+                            self.dm_sync_cancelled_siblings.insert(id, p.wallet);
+                        } else {
+                            // Not remembered: its page will never count, so
+                            // it ends now as a veto (code audit r2 N1).
+                            self.dm_sibling_ended(&p.wallet, true);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut tally = DmSyncTally::default();
+        // Security-audit follow-up on W9: see identity-sync's arm above for
+        // the full rationale — refuse to verify ANY envelope in a page that
+        // exceeds this protocol's own max page size (`refused`, above),
+        // treating it as unproductive rather than paying the verification
+        // cost. The head allowance is per SESSION and granted only to a page
+        // that may carry head units — the first, or one asked with a head
+        // cursor (l2-node 0.156.0, implementation note (2)); the ride-alongs
+        // only on the final page (round-1 audit N2).
+        // Read before the envelopes are moved into the tally.
+        let step = dm_sync::head_step(pending.head, &response);
+        let withheld = response.head_withheld;
+        let clean_revision_2 = response.revision >= dm_sync::DM_SYNC_REVISION_2 && !withheld;
+        if refused {
+            warn!(
+                peer = %peer, wallet = %wallet, received = count,
+                expected_max = base_bound + head_allowance,
+                "dm-sync: response exceeds this protocol's own max page size; refusing to verify, treating as unproductive"
+            );
+        } else {
+            let deletion_min_ts =
+                window_start_ms(days_window_secs_zero_unlimited(self.dm_config.backfill_max_age_days));
+            tally = tally_dm_sync_envelopes(
+                &self.router,
+                &self.storage,
+                &wallet,
+                response.envelopes,
+                deletion_min_ts,
+                false,
+                &peer,
+            );
+        }
+        let DmSyncTally { admitted, dropped, neutral, head: head_count, vault_v2_unapplied } = tally;
+        info!(peer = %peer, wallet = %wallet, received = count, admitted, dropped, neutral, has_more = response.has_more, "dm-sync: applied batch");
+        if first {
+            self.dm_first_page_seen(&wallet, clean_revision_2 && vault_v2_unapplied == 0, withheld || vault_v2_unapplied > 0);
+        }
+        let head_suspect = pending.head_suspect || (head_open && (withheld || vault_v2_unapplied > 0));
+
+        if (refused && head_open) || step == dm_sync::HeadStep::Invalid {
+            if step == dm_sync::HeadStep::Invalid {
+                warn!(peer = %peer, wallet = %wallet, "dm-sync: head cursor does not advance; ending the session");
+            }
+            self.finish_dm_session(&wallet, DmHeadOutcome::Incomplete);
+            return None;
+        }
+        let head = match step {
+            dm_sync::HeadStep::Next(stage) => dm_sync::HeadAsk::Stage(stage),
+            dm_sync::HeadStep::Complete => {
+                let outcome = if head_suspect { DmHeadOutcome::Incomplete } else { DmHeadOutcome::Complete };
+                self.finish_dm_session(&wallet, outcome);
+                dm_sync::HeadAsk::Done
+            }
+            dm_sync::HeadStep::V1Only => {
+                self.finish_dm_session(&wallet, DmHeadOutcome::V1Only);
+                dm_sync::HeadAsk::Done
+            }
+            dm_sync::HeadStep::AlreadyDone | dm_sync::HeadStep::Invalid => dm_sync::HeadAsk::Done,
+        };
+        // Everything beyond the page's own bound counts against the head
+        // allowance, head type or not.
+        let head_used = if head_open {
+            pending.head_used.saturating_add(head_count.max(count.saturating_sub(base_bound)))
+        } else {
+            pending.head_used
+        };
+        let head_still_open = head != dm_sync::HeadAsk::Done;
+
+        // Audit final pre-mainnet W9: requester-side paging budget.
+        let pages_fetched = pending.pages_fetched + 1;
+        let consecutive_unproductive_pages = if admitted > 0 {
+            0
+        } else {
+            pending.consecutive_unproductive_pages + 1
+        };
+        let backstop = if pages_fetched >= MAX_PAGES_PER_SESSION {
+            warn!(peer = %peer, wallet = %wallet, pages_fetched, "dm-sync: hit page-count backstop; stopping this session");
+            true
+        } else if consecutive_unproductive_pages >= MAX_CONSECUTIVE_UNPRODUCTIVE_PAGES {
+            warn!(peer = %peer, wallet = %wallet, consecutive_unproductive_pages, "dm-sync: peer made no progress for too many consecutive pages; stopping this session");
+            true
+        } else {
+            false
+        };
+        let cursor = if response.has_more && !backstop { response.next_cursor } else { None };
+        let Some(cursor) = cursor else {
+            // Session over; a head still open stays incomplete.
+            if head_still_open {
+                self.finish_dm_session(&wallet, DmHeadOutcome::Incomplete);
+            }
+            return None;
+        };
+        Some((
+            cursor,
+            DmSyncPending {
+                peer_id: peer,
+                wallet,
+                pages_fetched,
+                consecutive_unproductive_pages,
+                head,
+                head_used,
+                head_suspect,
+            },
+        ))
     }
 
     /// Handle inbound + outbound dm-sync request-response events (Phase 2).
@@ -5798,155 +6479,46 @@ impl NetworkService {
                 message: Message::Response { request_id, response },
                 connection_id: _,
             } => {
-                let pending = match self.pending_dm_sync_requests.remove(&request_id) {
-                    Some(p) => p,
-                    None => {
-                        // A cancelled fanout sibling (l2-node 0.153.0): apply
-                        // only its order-independent head envelopes
-                        // (delegation, vault, settings, DM keys), no paging.
-                        if let Some(wallet) = self.dm_sync_cancelled_siblings.remove(&request_id) {
-                            if !response.auth_failed
-                                && !response.server_capped
-                                && response.envelopes.len()
-                                    <= dm_sync::max_page_envelopes(true, !response.has_more)
-                            {
-                                let t = tally_dm_sync_envelopes(
-                                    &self.router,
-                                    &self.storage,
-                                    &wallet,
-                                    response.envelopes,
-                                    0,
-                                    true,
-                                    &peer,
-                                );
-                                debug!(peer = %peer, admitted = t.admitted, dropped = t.dropped, "dm-sync: applied a cancelled sibling's head envelopes");
-                            }
-                        }
-                        return;
+                let Some(pending) = self.pending_dm_sync_requests.remove(&request_id) else {
+                    if let Some(wallet) = self.dm_sync_cancelled_siblings.remove(&request_id) {
+                        self.on_dm_sync_sibling_page(&peer, &wallet, response);
                     }
+                    return;
                 };
-                if response.auth_failed {
-                    // Our own request was rejected — a bug or clock skew. Don't
-                    // hammer; live gossip still covers newly-arriving DMs.
-                    warn!(peer = %peer, wallet = %pending.wallet, "dm-sync: responder rejected our auth");
+                let Some((cursor, next)) = self.on_dm_sync_page(peer, pending, response) else {
                     return;
-                }
-                if response.server_capped {
-                    return;
-                }
-                if response.envelopes.is_empty() && !response.has_more {
-                    return;
-                }
-                // Race-winner: cancel sibling requests for this wallet to others.
-                // Their first pages still arrive (l2-node 0.153.0): remember
-                // them so their head envelopes are applied too.
-                let wallet = pending.wallet.clone();
-                let cancelled: Vec<libp2p::request_response::OutboundRequestId> = self
-                    .pending_dm_sync_requests
-                    .iter()
-                    .filter(|(_, p)| p.peer_id != peer && p.wallet == wallet)
-                    .map(|(id, _)| *id)
-                    .collect();
-                for id in cancelled {
-                    if let Some(p) = self.pending_dm_sync_requests.remove(&id) {
-                        // Only a session's first request can be cancelled
-                        // (continuations are sent after the race is decided).
-                        if p.pages_fetched == 0
-                            && self.dm_sync_cancelled_siblings.len() < MAX_DM_SYNC_CANCELLED_SIBLINGS
-                        {
-                            self.dm_sync_cancelled_siblings.insert(id, p.wallet);
-                        }
-                    }
-                }
-
-                let count = response.envelopes.len();
-                let mut tally = DmSyncTally::default();
-                // Security-audit follow-up on W9: see identity-sync's arm
-                // above for the full rationale — refuse to verify ANY
-                // envelope in a page that exceeds this protocol's own max
-                // page size, treating it as unproductive rather than
-                // paying the verification cost. We always request revision
-                // 1 (l2-node 0.153.0): the head is allowed only on the first
-                // page (no cursor sent), the ride-alongs only on the final
-                // page (round-1 audit N2).
-                let page_bound = dm_sync::max_page_envelopes(pending.pages_fetched == 0, !response.has_more);
-                if count > page_bound {
-                    warn!(
-                        peer = %peer, wallet = %wallet, received = count,
-                        expected_max = page_bound,
-                        "dm-sync: response exceeds this protocol's own max page size; refusing to verify, treating as unproductive"
-                    );
-                } else {
-                    let deletion_min_ts =
-                        window_start_ms(days_window_secs_zero_unlimited(self.dm_config.backfill_max_age_days));
-                    tally = tally_dm_sync_envelopes(
-                        &self.router,
-                        &self.storage,
-                        &wallet,
-                        response.envelopes,
-                        deletion_min_ts,
-                        false,
-                        &peer,
-                    );
-                }
-                let DmSyncTally { admitted, dropped, neutral } = tally;
-                info!(peer = %peer, wallet = %wallet, received = count, admitted, dropped, neutral, has_more = response.has_more, "dm-sync: applied batch");
-
-                // Audit final pre-mainnet W9: requester-side paging budget.
-                let pages_fetched = pending.pages_fetched + 1;
-                let consecutive_unproductive_pages = if admitted > 0 {
-                    0
-                } else {
-                    pending.consecutive_unproductive_pages + 1
                 };
-                if pages_fetched >= MAX_PAGES_PER_SESSION {
-                    warn!(peer = %peer, wallet = %wallet, pages_fetched, "dm-sync: hit page-count backstop; stopping this session");
-                    return;
-                }
-                if consecutive_unproductive_pages >= MAX_CONSECUTIVE_UNPRODUCTIVE_PAGES {
-                    warn!(peer = %peer, wallet = %wallet, consecutive_unproductive_pages, "dm-sync: peer made no progress for too many consecutive pages; stopping this session");
-                    return;
-                }
-
-                if response.has_more {
-                    if let Some(cursor) = response.next_cursor {
-                        let network = self.topics.network_id().to_string();
-                        let max_age_secs = if self.dm_config.backfill_max_age_days == 0 {
-                            u64::MAX
-                        } else {
-                            self.dm_config.backfill_max_age_days.saturating_mul(24 * 3600)
-                        };
-                        // W5: reuse the cached wallet claim (this arm doesn't
-                        // go through register_local_dm_user, so there's no
-                        // freshly-attached one to prefer).
-                        let claim = self.wallet_claims.get(&wallet).cloned();
-                        let next_req = dm_sync::sign_request(
-                            &self.signing_key,
-                            &network,
-                            &peer.to_string(),
-                            &wallet,
-                            now_ms(),
-                            max_age_secs,
-                            Some(cursor),
-                            claim,
-                        );
-                        let next_id = self
-                            .swarm
-                            .behaviour_mut()
-                            .dm_sync
-                            .send_request(&peer, next_req);
-                        self.pending_dm_sync_requests.insert(
-                            next_id,
-                            DmSyncPending { peer_id: peer, wallet, pages_fetched, consecutive_unproductive_pages },
-                        );
-                    }
-                }
+                let network = self.topics.network_id().to_string();
+                let max_age_secs = if self.dm_config.backfill_max_age_days == 0 {
+                    u64::MAX
+                } else {
+                    self.dm_config.backfill_max_age_days.saturating_mul(24 * 3600)
+                };
+                // W5: reuse the cached wallet claim (this arm doesn't
+                // go through register_local_dm_user, so there's no
+                // freshly-attached one to prefer).
+                let claim = self.wallet_claims.get(&next.wallet).cloned();
+                let next_req = dm_sync::sign_request(
+                    &self.signing_key,
+                    &network,
+                    &peer.to_string(),
+                    &next.wallet,
+                    now_ms(),
+                    max_age_secs,
+                    Some(cursor),
+                    claim,
+                );
+                let next_id = self.swarm.behaviour_mut().dm_sync.send_request(&peer, next_req);
+                self.pending_dm_sync_requests.insert(next_id, next);
             }
             Event::OutboundFailure { peer, request_id, error, .. } => {
                 if let Some(p) = self.pending_dm_sync_requests.remove(&request_id) {
                     debug!(peer = %peer, wallet = %p.wallet, error = ?error, "dm-sync: outbound failed; siblings may succeed");
+                    self.dm_sync_request_ended(&p, true);
                 }
-                self.dm_sync_cancelled_siblings.remove(&request_id);
+                if let Some(wallet) = self.dm_sync_cancelled_siblings.remove(&request_id) {
+                    self.dm_sibling_ended(&wallet, false);
+                }
             }
             _ => {}
         }
@@ -9560,6 +10132,8 @@ impl NetworkService {
             payload: payload_bytes,
             signature: signature.to_bytes().to_vec(),
             relay_path: Vec::new(),
+            sig_alg: None,
+            signer_pk: None,
         };
 
         let envelope_bytes = match rmp_serde::to_vec(&envelope) {
@@ -9847,6 +10421,9 @@ impl NetworkService {
         let now = Instant::now();
         self.gossip_rate_limiter
             .retain(|_, w| now.duration_since(w.window_start) < GOSSIP_RATE_WINDOW * 4);
+        // Idle for more than 2 windows (120 s) → pruned (protocol §8.1.6).
+        self.pq_sig_budget
+            .retain(|_, w| now.duration_since(w.window_start) < PQ_SIG_BUDGET_WINDOW * 2);
         // Staleness-based, not value-based (Security Audit, W10
         // follow-up) — see the field doc on `gossip_app_score` for why a
         // value-only (`score != 0`) prune left an exploitable gap.
@@ -9906,7 +10483,14 @@ impl NetworkService {
         self.counters.add_bytes_in(data.len() as u64);
         self.counters.inc_messages_received();
 
-        let result = self.router.process_gossip_message(data);
+        // l2-node 0.156.0: the router asks the per-peer signature-check
+        // budget for a post-quantum refusal class before any signature work
+        // (protocol §8.1.6). Disjoint field borrows: the budget map is not
+        // part of the router.
+        let budget_map = &mut self.pq_sig_budget;
+        let result = self
+            .router
+            .process_gossip_message_budgeted(data, &mut || check_pq_sig_budget(budget_map, propagation_source));
         // The gossipsub verdict is a pure function of the router result
         // (`gossip_acceptance_for`, unit-tested); the arms below only add
         // logging/metrics/side effects.
@@ -10831,6 +11415,8 @@ mod backfill_throttle_tests {
             payload,
             signature: sig.to_bytes().to_vec(),
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         })
         .unwrap()
     }
@@ -12105,6 +12691,9 @@ mod backfill_0152_tests;
 mod backfill_0153_tests;
 
 #[cfg(test)]
+mod dm_sync_rev2_tests;
+
+#[cfg(test)]
 mod backfill_0151_tests {
     //! l2-node 0.151.0: receiver-side binding of synced DeletionRequests
     //! (G5) and the identity-pull sampling of backfilled authors (G9).
@@ -12146,6 +12735,8 @@ mod backfill_0151_tests {
             payload,
             signature: sig.to_bytes().to_vec(),
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         (rmp_serde::to_vec_named(&env).unwrap(), msg_id)
     }

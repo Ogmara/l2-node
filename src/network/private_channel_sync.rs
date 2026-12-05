@@ -2511,6 +2511,8 @@ mod tests {
             payload: rmp_serde::to_vec_named(&payload).unwrap(),
             signature: vec![0u8; 64],
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         storage
             .put_cf(schema::cf::CHANNEL_MSGS, &schema::encode_channel_msg_key(channel_id, lamport_ts, &msg_id), &[])
@@ -2622,6 +2624,8 @@ mod tests {
             payload: rmp_serde::to_vec_named(&payload).unwrap(),
             signature: vec![0u8; 64],
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         let raw = rmp_serde::to_vec_named(&env).unwrap();
         storage.store_message(&req_id, &raw).unwrap();
@@ -2689,6 +2693,8 @@ mod tests {
             payload: Vec::new(),
             signature: vec![],
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         storage
             .put_cf(
@@ -2720,6 +2726,8 @@ mod tests {
                 payload: Vec::new(),
                 signature: vec![],
                 relay_path: vec![],
+                sig_alg: None,
+                signer_pk: None,
             };
             storage.put_cf(schema::cf::MESSAGES, &mid, &rmp_serde::to_vec_named(&env).unwrap()).unwrap();
         }
@@ -2833,6 +2841,8 @@ mod meta_reserve_tests {
             payload: vec![],
             signature: vec![],
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         s.put_cf(schema::cf::CHANNEL_META_MSGS, &schema::encode_channel_meta_key(CID, t as u8, ts_ms, &id), &[])
             .unwrap();
@@ -2853,6 +2863,8 @@ mod meta_reserve_tests {
             payload: vec![],
             signature: vec![],
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         s.put_cf(schema::cf::CHANNEL_MSGS, &schema::encode_channel_msg_key(CID, (BASE + n) * 1000, &id), &[])
             .unwrap();
@@ -3065,6 +3077,8 @@ mod meta_paging_tests {
             payload,
             signature: sig.to_bytes().to_vec(),
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         })
         .unwrap()
     }
@@ -3212,6 +3226,8 @@ mod meta_paging_tests {
                             tainted = true;
                         }
                     }
+                    // l2-node 0.156.0: a post-quantum refusal is neutral.
+                    RouteResult::Rejected(ref r) if crate::messages::router::is_pq_neutral_refusal(r) => {}
                     _ => tainted = true,
                 }
             }
@@ -4038,6 +4054,8 @@ mod meta_paging_tests {
                             tainted = true;
                         }
                     }
+                    // l2-node 0.156.0: a post-quantum refusal is neutral.
+                    RouteResult::Rejected(ref r) if crate::messages::router::is_pq_neutral_refusal(r) => {}
                     _ => tainted = true,
                 }
             }
@@ -4737,6 +4755,8 @@ mod device_claim_tests {
             payload,
             signature: signing::sign_klever_message(&w.sk, claim.as_bytes()).to_bytes().to_vec(),
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         s.store_message(&msg_id, &rmp_serde::to_vec_named(&env).unwrap()).unwrap();
         s.put_cf(
@@ -4944,6 +4964,8 @@ mod device_claim_tests {
                 payload,
                 signature: signing::sign_klever_message(wallet_signer, claim.as_bytes()).to_bytes().to_vec(),
                 relay_path: vec![],
+                sig_alg: None,
+                signer_pk: None,
             };
             s.store_message(&msg_id, &rmp_serde::to_vec_named(&env).unwrap()).unwrap();
             s.put_cf(

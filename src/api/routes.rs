@@ -829,7 +829,18 @@ pub struct HealthResponse {
     /// (`key_commitment`/`key_ts`, 409 conflicts, `GET
     /// /channels/{id}/key-commitment`, `GET /keys/{scope}?proof=1`).
     /// Clients refuse to establish private-channel epochs on nodes without it.
+    /// `"pq_kem_v1"` (l2-node 0.156.0) = v2 device bindings with an X-Wing
+    /// KEM key, hybrid wraps (`wrap_alg`/`kem_ct`), the activation cutover
+    /// and dm-sync revision 2 (protocol §2.4, §8.1, §8.1.6, §8.5.5a).
+    /// `"key_vault_v2"` (l2-node 0.156.0) = `KeyVaultSyncV2` (0x3A) and
+    /// `GET /api/v1/key-vault-v2` (protocol §2.5.1).
     pub features: &'static [&'static str],
+    /// This node's compiled `PQ_KEM_ACTIVATION_MS` (l2-node 0.156.0,
+    /// diagnostic only; clients never adopt it). Omitted while the
+    /// network's value is not set yet (testnet before plan Phase 7):
+    /// `u64::MAX` would not survive a JSON number in JavaScript.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pq_kem_activation_ms: Option<u64>,
     // NOTE: the node operator's Klever wallet is deliberately NOT exposed
     // here. It lives on `GET /api/v1/registration/info` as `operator_address`,
     // which is the endpoint a client actually calls before registering.
@@ -903,7 +914,10 @@ pub struct OkResponse {
 // --- Public endpoint handlers ---
 
 /// Feature flags advertised on `/health` (see `HealthResponse::features`).
-pub const NODE_FEATURES: &[&str] = &["key_commitment_v1"];
+// `pq_kem_v1` includes dm-sync revision 2, which withholds hybrid DM wraps
+// and 0x3A from revision-1 (0.153–0.155) peers that would count them as
+// Invalid; `key_vault_v2` = 0x3A + `GET /api/v1/key-vault-v2` (l2-node 0.156.0).
+pub const NODE_FEATURES: &[&str] = &["key_commitment_v1", "pq_kem_v1", "key_vault_v2"];
 
 /// GET /api/v1/health
 pub async fn health(Extension(state): Extension<Arc<AppState>>) -> Json<HealthResponse> {
@@ -921,6 +935,8 @@ pub async fn health(Extension(state): Extension<Arc<AppState>>) -> Json<HealthRe
         node_id: state.node_id.clone(),
         network: state.klever_network.clone(),
         features: NODE_FEATURES,
+        pq_kem_activation_ms: Some(state.router.pq_activation_ms())
+            .filter(|ms| *ms != u64::MAX),
     })
 }
 
@@ -2250,7 +2266,9 @@ pub(crate) fn gossip_topic_for_envelope(
         // affect the SENDER's own record and can't roll newer content back.
         // Rides `topic_profile` alongside ProfileUpdate / Follow / Unfollow —
         // the same per-wallet-user-state channel every node already subscribes.
-        MessageType::SettingsSync | MessageType::KeyVaultSync => {
+        // KeyVaultSyncV2 (0x3A, l2-node 0.156.0) rides the same topic under
+        // the same rule (protocol §2.5.1).
+        MessageType::SettingsSync | MessageType::KeyVaultSync | MessageType::KeyVaultSyncV2 => {
             Some(gossip::topic_profile(network_id))
         }
         _ => None,
@@ -3130,15 +3148,36 @@ pub async fn get_enc_keys(
         .prefix_iter_cf(cf::DEVICE_ENC_KEYS, &prefix, 256)
     {
         Ok(entries) => {
-            // Return only active keys — revocation tombstones (`revoked: true`) are
-            // kept in the CF to block replayed re-binds (protocol §2.4) but must not
-            // be served to senders.
-            let keys: Vec<serde_json::Value> = entries
+            // Return only active keys — superseded rows (`revoked: true`) stay in
+            // the CF for the device's history but must not be served to senders;
+            // explicit revokes live in their own CF since l2-node 0.156.0.
+            let active: Vec<serde_json::Value> = entries
                 .into_iter()
                 .filter_map(|(_, v)| serde_json::from_slice::<serde_json::Value>(&v).ok())
                 .filter(|r| !r.get("revoked").and_then(|b| b.as_bool()).unwrap_or(false))
-                .map(mark_enc_key_binding)
                 .collect();
+            // l2-node 0.156.0: revoking an enc_pub retires its KEM key
+            // (protocol §2.4) — never serve it, on any row. One point lookup
+            // per served KEM key in the derived retired-KEM index.
+            let mut retired: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for r in &active {
+                if let Some(kp) = r.get("kem_pub").and_then(|k| k.as_str()) {
+                    let hit = crate::messages::enc_keys::kem_hash(kp)
+                        .map(|h| crate::messages::enc_keys::kem_retired_at(&state.storage, &wallet, &h))
+                        .transpose();
+                    match hit {
+                        Ok(Some(Some(_))) => {
+                            retired.insert(kp.to_ascii_lowercase());
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            tracing::error!(error = %e, "retired-kem lookup failed");
+                            return (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response();
+                        }
+                    }
+                }
+            }
+            let keys: Vec<serde_json::Value> = active.into_iter().map(|r| mark_enc_key_binding(r, &retired)).collect();
             // G1 (l2-node 0.151.0): an empty directory on this node may only
             // mean the wallet bound its keys before this node joined (the
             // bindings are gossip-only otherwise). Ask peers for the wallet's
@@ -3179,17 +3218,46 @@ pub async fn get_enc_keys(
 /// Annotate one served enc-key row with `"bound"` (l2-node 0.142.0): `true`
 /// iff it carries a well-formed `wallet_signature` (std base64 of 64 bytes).
 /// A malformed signature field is dropped and the row served unbound.
-fn mark_enc_key_binding(mut row: serde_json::Value) -> serde_json::Value {
-    let bound = row
-        .get("wallet_signature")
-        .and_then(|v| v.as_str())
-        .and_then(|s| base64::Engine::decode(&base64::engine::general_purpose::STANDARD, s).ok())
-        .is_some_and(|b| b.len() == 64);
+fn mark_enc_key_binding(mut row: serde_json::Value, retired_kem: &std::collections::HashSet<String>) -> serde_json::Value {
+    let sig64 = |field: &str, row: &serde_json::Value| {
+        row.get(field)
+            .and_then(|v| v.as_str())
+            .and_then(|s| base64::Engine::decode(&base64::engine::general_purpose::STANDARD, s).ok())
+            .is_some_and(|b| b.len() == 64)
+    };
+    let mut bound = sig64("wallet_signature", &row);
+    // l2-node 0.156.0 (protocol §2.4, D26): the KEM key is served with the
+    // signature of the v2 binding that set it. `kem_bound` = that binding
+    // was for THIS row's device_id, so the v2 claim rebuilt from the served
+    // fields is exactly the string the node verified at ingest (no crypto
+    // at serve time). Clients verify it themselves before wrapping.
+    let kem_pub = row.get("kem_pub").and_then(|k| k.as_str()).map(str::to_ascii_lowercase);
+    let has_kem = kem_pub.as_ref().is_some_and(|k| !retired_kem.contains(k));
+    let kem_bound = has_kem
+        && sig64("kem_wallet_signature", &row)
+        && row.get("kem_device_id").and_then(|d| d.as_str()) == row.get("device_id").and_then(|d| d.as_str());
+    // A v2 classic winner signs the v2 claim, which needs the KEM fields; once
+    // its KEM key is retired (withheld) clients cannot rebuild that claim, so
+    // the row is served unbound (security audit round 1, finding 6).
+    if !has_kem && row.get("claim_version").and_then(|v| v.as_u64()) == Some(2) {
+        bound = false;
+    }
     if let serde_json::Value::Object(ref mut map) = row {
         if !bound {
             map.remove("wallet_signature");
         }
         map.insert("bound".into(), serde_json::json!(bound));
+        if !has_kem {
+            for f in ["kem_alg", "kem_pub", "kem_ts", "kem_wallet_signature"] {
+                map.remove(f);
+            }
+        }
+        map.insert("kem_bound".into(), serde_json::json!(kem_bound));
+        // Rows written before 0.156.0 were all v1 bindings.
+        map.entry("claim_version").or_insert(serde_json::json!(1));
+        for f in ["claim_id", "kem_claim_id", "kem_device_id", "hist", "kem_seen"] {
+            map.remove(f);
+        }
     }
     row
 }
@@ -4225,6 +4293,8 @@ mod federate_channel_envelope_guard_tests {
             payload: rmp_serde::to_vec_named(&payload).unwrap(),
             signature: vec![],
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         rmp_serde::to_vec_named(&env).unwrap()
     }
@@ -4253,6 +4323,8 @@ mod federate_channel_envelope_guard_tests {
             payload: rmp_serde::to_vec_named(&payload).unwrap(),
             signature: vec![],
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         rmp_serde::to_vec_named(&env).unwrap()
     }
@@ -8103,6 +8175,8 @@ async fn build_and_gossip_dual_delegation(
         payload: payload_bytes,
         signature: wallet_sig,
         relay_path: Vec::new(),
+        sig_alg: None,
+        signer_pk: None,
     };
     let envelope_bytes = match envelope.to_bytes() {
         Ok(b) => b,
@@ -8506,6 +8580,45 @@ pub async fn get_key_vault(
         Ok(None) => (StatusCode::NOT_FOUND, "no key vault found").into_response(),
         Err(e) => {
             tracing::error!(error = %e, "Failed to get key vault");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response()
+        }
+    }
+}
+
+/// GET /api/v1/key-vault-v2 — the caller's key vault v2 (l2-node 0.156.0,
+/// protocol §2.5.1; authenticated, host-bound, own wallet only). Same rules as
+/// [`get_key_vault`]; publishing flows through 0x3A message ingestion.
+///
+/// The 404 body is JSON `{"error":"not_found","dm_sync_head":…}`: whether
+/// THIS process finished a dm-sync revision-2 head for the wallet
+/// (`complete`), started or finished one without it (`incomplete`), or ran
+/// none (`unknown`). Advisory only: clients never decide a mint on it
+/// (protocol §2.5.1, decision D34); nothing about it is stored.
+pub async fn get_key_vault_v2(
+    Extension(state): Extension<Arc<AppState>>,
+    Extension(auth_user): Extension<AuthUser>,
+) -> impl IntoResponse {
+    match state.storage.get_key_vault_v2(&auth_user.address) {
+        Ok(Some(data)) => match serde_json::from_slice::<serde_json::Value>(&data) {
+            Ok(json) => Json(json).into_response(),
+            Err(e) => {
+                tracing::error!(error = %e, "Stored key vault v2 is not valid JSON");
+                (StatusCode::INTERNAL_SERVER_ERROR, "corrupt vault").into_response()
+            }
+        },
+        Ok(None) => {
+            let head = state
+                .storage
+                .dm_sync_head(&auth_user.address)
+                .map_or("unknown", crate::storage::rocks::DmSyncHeadState::as_str);
+            (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": "not_found", "dm_sync_head": head })),
+            )
+                .into_response()
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "Failed to get key vault v2");
             (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response()
         }
     }
@@ -10730,6 +10843,8 @@ mod encrypted_chat_edit_projection_tests {
             payload: rmp_serde::to_vec_named(&payload).unwrap(),
             signature: Vec::new(),
             relay_path: Vec::new(),
+            sig_alg: None,
+            signer_pk: None,
         }
     }
 
@@ -10762,6 +10877,8 @@ mod encrypted_chat_edit_projection_tests {
             payload: rmp_serde::to_vec_named(&payload).unwrap(),
             signature: Vec::new(),
             relay_path: Vec::new(),
+            sig_alg: None,
+            signer_pk: None,
         }
     }
 
@@ -10776,6 +10893,8 @@ mod encrypted_chat_edit_projection_tests {
             payload: rmp_serde::to_vec_named(&edit).unwrap(),
             signature: Vec::new(),
             relay_path: Vec::new(),
+            sig_alg: None,
+            signer_pk: None,
         }
     }
 
@@ -11191,6 +11310,8 @@ mod channel_resubscribe_tests {
             payload,
             signature: Vec::new(),
             relay_path: Vec::new(),
+            sig_alg: None,
+            signer_pk: None,
         }
     }
 
@@ -11256,6 +11377,8 @@ mod gossip_bridge_tests {
             payload,
             signature: Vec::new(),
             relay_path: Vec::new(),
+            sig_alg: None,
+            signer_pk: None,
         }
     }
 
@@ -11650,6 +11773,20 @@ mod gossip_bridge_tests {
             gossip_topic_for_envelope(&env, "testnet"),
             Some(crate::network::gossip::topic_profile("testnet")),
         );
+
+        // Vault v2 (0x3A, l2-node 0.156.0) rides the same topic.
+        let v2 = crate::messages::types::KeyVaultSyncV2Payload {
+            header: vec![1],
+            nonce: [0u8; 24],
+            encrypted_vault: vec![7; 16],
+            format_version: 2,
+            updated_at: 789,
+        };
+        let env = envelope(MessageType::KeyVaultSyncV2, rmp_serde::to_vec_named(&v2).unwrap());
+        assert_eq!(
+            gossip_topic_for_envelope(&env, "testnet"),
+            Some(crate::network::gossip::topic_profile("testnet")),
+        );
     }
 }
 
@@ -11689,6 +11826,8 @@ mod w37_news_item_visible_tests {
             payload: rmp_serde::to_vec_named(&payload).unwrap(),
             signature: Vec::new(),
             relay_path: Vec::new(),
+            sig_alg: None,
+            signer_pk: None,
         }
     }
 
@@ -11710,6 +11849,8 @@ mod w37_news_item_visible_tests {
             payload: rmp_serde::to_vec_named(&payload).unwrap(),
             signature: Vec::new(),
             relay_path: Vec::new(),
+            sig_alg: None,
+            signer_pk: None,
         }
     }
 
@@ -11729,6 +11870,8 @@ mod w37_news_item_visible_tests {
             payload: rmp_serde::to_vec_named(&payload).unwrap(),
             signature: Vec::new(),
             relay_path: Vec::new(),
+            sig_alg: None,
+            signer_pk: None,
         }
     }
 
@@ -11895,6 +12038,8 @@ mod w37_target_news_item_visible_tests {
             payload: rmp_serde::to_vec_named(&payload).unwrap(),
             signature: Vec::new(),
             relay_path: Vec::new(),
+            sig_alg: None,
+            signer_pk: None,
         };
         storage
             .put_cf(cf::MESSAGES, &msg_id, &rmp_serde::to_vec_named(&env).unwrap())
@@ -11968,6 +12113,8 @@ mod invite_proof_notification_tests {
             payload: rmp_serde::to_vec_named(&p).unwrap(),
             signature: vec![0u8; 64],
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         let raw = rmp_serde::to_vec_named(&env).unwrap();
         s.store_message(&env.msg_id, &raw).unwrap();
@@ -12285,17 +12432,56 @@ mod enc_key_binding_tests {
     use super::mark_enc_key_binding;
     use base64::Engine as _;
 
+    fn mark(row: serde_json::Value) -> serde_json::Value {
+        mark_enc_key_binding(row, &Default::default())
+    }
+
     #[test]
     fn rows_are_marked_bound_only_with_a_well_formed_signature() {
         let sig = base64::engine::general_purpose::STANDARD.encode([1u8; 64]);
-        let bound = mark_enc_key_binding(serde_json::json!({ "enc_pub": "aa", "wallet_signature": sig }));
+        let bound = mark(serde_json::json!({ "enc_pub": "aa", "wallet_signature": sig }));
         assert_eq!(bound["bound"], true);
         assert_eq!(bound["wallet_signature"], sig);
-        let legacy = mark_enc_key_binding(serde_json::json!({ "enc_pub": "aa" }));
+        let legacy = mark(serde_json::json!({ "enc_pub": "aa" }));
         assert_eq!(legacy["bound"], false);
-        let bad = mark_enc_key_binding(serde_json::json!({ "enc_pub": "aa", "wallet_signature": "AAAA" }));
+        assert_eq!(legacy["claim_version"], 1, "a pre-0.156 row is a v1 binding");
+        let bad = mark(serde_json::json!({ "enc_pub": "aa", "wallet_signature": "AAAA" }));
         assert_eq!(bad["bound"], false);
         assert!(bad.get("wallet_signature").is_none(), "malformed signature dropped");
+    }
+
+    /// l2-node 0.156.0: KEM fields are served with `kem_bound` only when the
+    /// KEM key was bound for the row's own device; a retired KEM key and the
+    /// internal fields are never served.
+    #[test]
+    fn kem_fields_are_served_bound_per_device_and_never_when_retired() {
+        let sig = base64::engine::general_purpose::STANDARD.encode([1u8; 64]);
+        let row = |kem_dev: &str| {
+            serde_json::json!({
+                "enc_pub": "aa", "device_id": "d1", "wallet_signature": sig, "claim_version": 2, "claim_id": "00",
+                "kem_alg": 1, "kem_pub": "AB", "kem_ts": 5, "kem_wallet_signature": sig,
+                "kem_claim_id": "00", "kem_device_id": kem_dev,
+            })
+        };
+        let served = mark(row("d1"));
+        assert_eq!(served["kem_bound"], true);
+        assert_eq!(served["kem_pub"], "AB");
+        assert_eq!(served["claim_version"], 2);
+        for internal in ["claim_id", "kem_claim_id", "kem_device_id"] {
+            assert!(served.get(internal).is_none(), "{internal} is internal");
+        }
+        assert_eq!(mark(row("d2"))["kem_bound"], false, "bound for another device");
+        let retired: std::collections::HashSet<String> = ["ab".to_string()].into();
+        let stripped = mark_enc_key_binding(row("d1"), &retired);
+        assert_eq!(stripped["kem_bound"], false);
+        assert_eq!(stripped["bound"], false, "a v2 claim cannot be rebuilt without its KEM key");
+        assert!(stripped.get("wallet_signature").is_none());
+        for f in ["kem_alg", "kem_pub", "kem_ts", "kem_wallet_signature"] {
+            assert!(stripped.get(f).is_none(), "retired KEM key: {f} not served");
+        }
+        let none = mark(serde_json::json!({ "enc_pub": "aa", "wallet_signature": sig }));
+        assert_eq!(none["kem_bound"], false);
+        assert!(none.get("kem_pub").is_none());
     }
 }
 
@@ -12344,6 +12530,8 @@ mod local_channel_activity_tests {
             payload: rmp_serde::to_vec(&ChannelJoinPayload { channel_id: cid, invite: None }).unwrap(),
             signature: Vec::new(),
             relay_path: Vec::new(),
+            sig_alg: None,
+            signer_pk: None,
         };
         rmp_serde::to_vec(&env).unwrap()
     }
@@ -12458,6 +12646,8 @@ mod channel_messages_around_tests {
             payload: vec![1, 2, 3],
             signature: Vec::new(),
             relay_path: Vec::new(),
+            sig_alg: None,
+            signer_pk: None,
         };
         s.storage.put_cf(cf::MESSAGES, &id, &rmp_serde::to_vec(&env).unwrap()).unwrap();
         s.storage

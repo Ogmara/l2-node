@@ -15,31 +15,31 @@ use crate::messages::types::{
 use crate::storage::identity::IdentityResolver;
 use tempfile::TempDir;
 
-const DAY_MS: u64 = 86_400_000;
+pub(super) const DAY_MS: u64 = 86_400_000;
 
-fn config() -> Config {
+pub(super) fn config() -> Config {
     let mut c: Config = toml::from_str(&Config::default_toml()).unwrap();
     c.network.listen_port = 0;
     c.network.enable_mdns = false;
     c
 }
 
-fn net() -> String {
+pub(super) fn net() -> String {
     config().network_id().to_string()
 }
 
-struct W {
-    sk: ed25519_dalek::SigningKey,
-    addr: String,
+pub(super) struct W {
+    pub(super) sk: ed25519_dalek::SigningKey,
+    pub(super) addr: String,
 }
 
-fn wallet() -> W {
+pub(super) fn wallet() -> W {
     let sk = crypto::generate_keypair();
     let addr = crypto::pubkey_to_address(&sk.verifying_key()).unwrap();
     W { sk, addr }
 }
 
-fn router() -> (MessageRouter, Storage, TempDir) {
+pub(super) fn router() -> (MessageRouter, Storage, TempDir) {
     let dir = TempDir::new().unwrap();
     let storage = Storage::open(dir.path()).unwrap();
     let r = MessageRouter::new(
@@ -51,10 +51,13 @@ fn router() -> (MessageRouter, Storage, TempDir) {
         Arc::new(NetworkCounters::new()),
         crate::config::RateLimitsConfig::default(),
     );
+    // These tests exercise dm-sync with classic wraps; the default config is
+    // mainnet, where PQ_KEM_ACTIVATION_MS = 0 refuses them (l2-node 0.156.0).
+    r.set_pq_activation_ms(u64::MAX);
     (r, storage, dir)
 }
 
-fn signed<P: serde::Serialize>(w: &W, msg_type: MessageType, payload: &P, ts: u64) -> (Vec<u8>, [u8; 32]) {
+pub(super) fn signed<P: serde::Serialize>(w: &W, msg_type: MessageType, payload: &P, ts: u64) -> (Vec<u8>, [u8; 32]) {
     let net = net();
     let payload = rmp_serde::to_vec_named(payload).unwrap();
     let msg_id = crypto::compute_msg_id(&net, &w.sk.verifying_key().to_bytes(), &payload, ts);
@@ -77,11 +80,13 @@ fn signed<P: serde::Serialize>(w: &W, msg_type: MessageType, payload: &P, ts: u6
         payload,
         signature: sig.to_bytes().to_vec(),
         relay_path: vec![],
+        sig_alg: None,
+        signer_pk: None,
     };
     (rmp_serde::to_vec_named(&env).unwrap(), msg_id)
 }
 
-fn dm(from: &W, to: &str, ts: u64, content_len: usize) -> (Vec<u8>, [u8; 32]) {
+pub(super) fn dm(from: &W, to: &str, ts: u64, content_len: usize) -> (Vec<u8>, [u8; 32]) {
     let p = DirectMessagePayload {
         recipient: to.to_string(),
         conversation_id: crypto::compute_conversation_id(&from.addr, to),
@@ -94,19 +99,19 @@ fn dm(from: &W, to: &str, ts: u64, content_len: usize) -> (Vec<u8>, [u8; 32]) {
     signed(from, MessageType::DirectMessage, &p, ts)
 }
 
-fn vault(w: &W, tag: u8, updated_at: u64, ts: u64, len: usize) -> (Vec<u8>, [u8; 32]) {
+pub(super) fn vault(w: &W, tag: u8, updated_at: u64, ts: u64, len: usize) -> (Vec<u8>, [u8; 32]) {
     let p = KeyVaultSyncPayload { encrypted_vault: vec![tag; len], nonce: [tag; 24], format_version: 1, updated_at };
     signed(w, MessageType::KeyVaultSync, &p, ts)
 }
 
-fn settings(w: &W, tag: u8, updated_at: u64, ts: u64, len: usize) -> (Vec<u8>, [u8; 32]) {
+pub(super) fn settings(w: &W, tag: u8, updated_at: u64, ts: u64, len: usize) -> (Vec<u8>, [u8; 32]) {
     let p = SettingsSyncPayload { encrypted_settings: vec![tag; len], nonce: [tag; 12], key_epoch: 1, updated_at };
     signed(w, MessageType::SettingsSync, &p, ts)
 }
 
 /// A DM-scope key envelope authored by `author`, wrapped for `target`'s
 /// device `dev`, in the conversation `(author, peer)` unless `scope` overrides.
-fn dm_key(author: &W, peer: &str, target: &str, dev: u8, epoch: u64, ts: u64, scope: Option<[u8; 32]>) -> (Vec<u8>, [u8; 32]) {
+pub(super) fn dm_key(author: &W, peer: &str, target: &str, dev: u8, epoch: u64, ts: u64, scope: Option<[u8; 32]>) -> (Vec<u8>, [u8; 32]) {
     let p = ChannelKeyEnvelopePayload {
         key_scope: scope.unwrap_or_else(|| crypto::compute_conversation_id(&author.addr, peer)),
         scope_kind: key_scope_kind::DM,
@@ -120,6 +125,8 @@ fn dm_key(author: &W, peer: &str, target: &str, dev: u8, epoch: u64, ts: u64, sc
         wrapped: vec![dev; 48],
         key_commitment: None,
         key_ts: None,
+        wrap_alg: None,
+        kem_ct: None,
     };
     signed(author, MessageType::ChannelKeyEnvelope, &p, ts)
 }
@@ -129,12 +136,12 @@ fn dm_reaction(w: &W, target: [u8; 32], emoji: &str, remove: bool, ts: u64) -> (
     signed(w, MessageType::DirectMessageReaction, &p, ts)
 }
 
-fn feed(r: &MessageRouter, raw: &[u8]) {
+pub(super) fn feed(r: &MessageRouter, raw: &[u8]) {
     let res = r.process_synced_message(raw);
     assert!(matches!(res, RouteResult::Accepted { .. }), "fixture rejected: {res:?}");
 }
 
-fn types_of(envs: &[Vec<u8>]) -> Vec<MessageType> {
+pub(super) fn types_of(envs: &[Vec<u8>]) -> Vec<MessageType> {
     envs.iter().map(|e| rmp_serde::from_slice::<Envelope>(e).unwrap().msg_type).collect()
 }
 
@@ -142,7 +149,7 @@ fn ids_of(envs: &[Vec<u8>]) -> Vec<[u8; 32]> {
     envs.iter().map(|e| rmp_serde::from_slice::<Envelope>(e).unwrap().msg_id).collect()
 }
 
-fn dm_req(wallet: &str, revision: u8, cursor: Option<dm_sync::DmCursor>) -> dm_sync::DmSyncRequest {
+pub(super) fn dm_req(wallet: &str, revision: u8, cursor: Option<dm_sync::DmCursor>) -> dm_sync::DmSyncRequest {
     dm_sync::DmSyncRequest {
         wallet: wallet.to_string(),
         requester_pubkey: vec![0; 32],
@@ -156,7 +163,7 @@ fn dm_req(wallet: &str, revision: u8, cursor: Option<dm_sync::DmCursor>) -> dm_s
 }
 
 /// One full session against `rs` (pages in order), applied on `r2`/`s2`.
-fn session(rs: &Storage, r2: &MessageRouter, s2: &Storage, wallet: &str, revision: u8) -> (DmSyncTally, Vec<Vec<u8>>) {
+pub(super) fn session(rs: &Storage, r2: &MessageRouter, s2: &Storage, wallet: &str, revision: u8) -> (DmSyncTally, Vec<Vec<u8>>) {
     let now = crate::util::now_ms();
     let mut cursor = None;
     let mut total = DmSyncTally::default();
@@ -551,7 +558,7 @@ fn wire_compatible_with_0152_peers_both_ways() {
         timestamp: 5,
         signature: vec![2; 64],
         max_age_secs: 10,
-        cursor: Some(dm_sync::DmCursor { conversation_id: [1; 32], after_timestamp: 3, after_msg_id: [2; 32] }),
+        cursor: Some(dm_sync::DmCursor { conversation_id: [1; 32], after_timestamp: 3, after_msg_id: [2; 32], head: None }),
         wallet_claim: None,
     };
     let as_new: dm_sync::DmSyncRequest = cbor_roundtrip_req(old);
@@ -614,7 +621,7 @@ async fn dm_reaper_removes_expired_reaction_rows() {
     assert!(storage.get_cf(schema::cf::MESSAGES, &re_id).unwrap().is_none());
 }
 
-async fn test_service(cfg: &Config, storage: Storage) -> NetworkService {
+pub(super) async fn test_service(cfg: &Config, storage: Storage) -> NetworkService {
     let identity = IdentityResolver::new(storage.clone());
     let keypair = libp2p::identity::Keypair::generate_ed25519();
     let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -657,14 +664,14 @@ fn register(s: &Storage, addr: &str) {
 }
 
 /// A device key: signs as its `ogd1…` address.
-fn device() -> W {
+pub(super) fn device() -> W {
     let sk = crypto::generate_keypair();
     let addr = crypto::device_pubkey_to_address(&sk.verifying_key()).unwrap();
     W { sk, addr }
 }
 
 /// A dual-signed `DeviceDelegation` of `dev` by wallet `w`.
-fn delegation(w: &W, dev: &W, ts: u64) -> Vec<u8> {
+pub(super) fn delegation(w: &W, dev: &W, ts: u64) -> Vec<u8> {
     use crate::messages::types::{DelegationPermissions, DeviceDelegationPayload};
     let dev_hex = hex::encode(dev.sk.verifying_key().to_bytes());
     let claim = crate::network::private_channel_sync::device_delegation_claim_string(&net(), &dev_hex, &w.addr, ts);
@@ -686,6 +693,8 @@ fn delegation(w: &W, dev: &W, ts: u64) -> Vec<u8> {
         payload,
         signature: signing::sign_klever_message(&w.sk, claim.as_bytes()).to_bytes().to_vec(),
         relay_path: vec![],
+        sig_alg: None,
+        signer_pk: None,
     })
     .unwrap()
 }
@@ -849,10 +858,13 @@ fn neutral_refusals_and_page_bounds() {
     assert_eq!((out.admitted, out.dropped, out.neutral), (0, 0, 1));
 
     use dm_sync::max_page_envelopes as b;
-    assert_eq!(b(false, false), dm_sync::MAX_ENVELOPES_PER_RESPONSE);
-    assert_eq!(b(true, false), dm_sync::MAX_ENVELOPES_PER_RESPONSE + dm_sync::DM_HEAD_CAP);
-    assert_eq!(b(false, true), dm_sync::MAX_ENVELOPES_PER_PAGE_WITH_RIDE_ALONGS + dm_sync::DM_REACTION_CAP);
-    assert_eq!(b(true, true), dm_sync::MAX_ENVELOPES_PER_PAGE_WITH_RIDE_ALONGS + dm_sync::DM_HEAD_CAP + dm_sync::DM_REACTION_CAP);
+    let full = dm_sync::DM_HEAD_CAP_V2;
+    assert_eq!(b(0, false), dm_sync::MAX_ENVELOPES_PER_RESPONSE);
+    assert_eq!(b(full, false), dm_sync::MAX_ENVELOPES_PER_RESPONSE + dm_sync::DM_HEAD_CAP_V2);
+    assert_eq!(b(0, true), dm_sync::MAX_ENVELOPES_PER_PAGE_WITH_RIDE_ALONGS + dm_sync::DM_REACTION_CAP);
+    assert_eq!(b(full, true), dm_sync::MAX_ENVELOPES_PER_PAGE_WITH_RIDE_ALONGS + dm_sync::DM_HEAD_CAP_V2 + dm_sync::DM_REACTION_CAP);
+    // A revision-1 responder's single-page head fits the revision-2 allowance.
+    assert!(dm_sync::DM_HEAD_CAP <= dm_sync::DM_HEAD_CAP_V2);
 }
 
 /// N7: a cancelled sibling's DM key envelopes (and delegations) apply too.

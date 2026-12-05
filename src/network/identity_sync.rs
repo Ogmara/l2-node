@@ -194,7 +194,18 @@ pub struct IdentitySyncRequest {
     /// RESERVED — multi-round handshake. Always 0.
     #[serde(default)]
     pub round: u8,
+    /// The requester's identity-sync revision (l2-node 0.156.0+,
+    /// `IDENTITY_SYNC_REVISION`; absent = 0 = older requester). Not part of
+    /// any signed string; an older responder ignores it.
+    #[serde(default)]
+    pub revision: u8,
 }
+
+/// Identity-sync revision this node speaks (l2-node 0.156.0): 1 = accepts
+/// v2 `DeviceEncBinding`s (with `kem_alg`/`kem_pub`, protocol §2.4). A
+/// 0.151–0.155 requester verifies a v2 binding against the v1 claim, fails
+/// and would Reject it as a peer fault, so it is never served one.
+pub const IDENTITY_SYNC_REVISION: u8 = 1;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IdentitySyncResponse {
@@ -307,6 +318,16 @@ fn segment_rows(
     Ok((out, work))
 }
 
+/// `true` for a `DeviceEncBinding` envelope that carries a KEM key (a v2
+/// binding, l2-node 0.156.0). Undecodable bytes count as v1 (served as
+/// before; the receiver re-validates every envelope anyway).
+fn is_v2_binding(raw: &[u8]) -> bool {
+    rmp_serde::from_slice::<crate::messages::envelope::Envelope>(raw)
+        .ok()
+        .and_then(|e| rmp_serde::from_slice::<crate::messages::types::DeviceEncBindingPayload>(&e.payload).ok())
+        .is_some_and(|p| p.kem_alg.is_some() || p.kem_pub.is_some())
+}
+
 /// Build a response: scan the wallet's `IDENTITY_ENVELOPES` prefix, filter by
 /// requested scopes, page from the cursor, and re-serve the original signed
 /// envelopes from `MESSAGES`. Caps at `max_envelopes`.
@@ -362,8 +383,14 @@ pub fn build_response_metered(
         request.wallet.clone()
     };
 
+    // A revision-0 requester is never served a v2 binding (0.156.0). Such
+    // rows are skipped without counting toward the page, but every row
+    // examined counts toward a scan cap of 4 × the page size, so a wallet
+    // of withheld rows still pages forward in bounded steps (protocol §8.4.2).
+    let withhold_v2 = request.revision < IDENTITY_SYNC_REVISION;
+    let scan_cap = if withhold_v2 { max_envelopes.saturating_mul(4) } else { usize::MAX };
     // Probe one extra row to detect `has_more` precisely.
-    let probe_limit = max_envelopes.saturating_add(1);
+    let probe_limit = if withhold_v2 { scan_cap } else { max_envelopes }.saturating_add(1);
     let start_seg = match request.cursor.as_ref() {
         None => 0,
         Some(c) => match segment_of(c.after_msg_type) {
@@ -406,10 +433,11 @@ pub fn build_response_metered(
     let mut next_cursor: Option<IdentityCursor> = None;
     let mut more_in_batch = false;
 
-    for (msg_type, ts, msg_id) in rows {
-        // Page is full — stop BEFORE consuming this row so the next page
-        // resumes at it (cursor stays at the previous row).
-        if envelopes.len() >= max_envelopes {
+    for (examined, (msg_type, ts, msg_id)) in rows.into_iter().enumerate() {
+        // Page is full (or the scan cap is reached) — stop BEFORE consuming
+        // this row so the next page resumes at it (cursor stays at the
+        // previous row).
+        if envelopes.len() >= max_envelopes || examined >= scan_cap {
             more_in_batch = true;
             break;
         }
@@ -435,9 +463,14 @@ pub fn build_response_metered(
         // Re-serve the ORIGINAL signed envelope; receiver re-validates it.
         // A missing MESSAGES entry (shouldn't happen) just advances the cursor.
         if let Ok(Some(raw)) = storage.get_cf(schema::cf::MESSAGES, &msg_id) {
+            if withhold_v2 && msg_type == MessageType::DeviceEncBinding as u8 && is_v2_binding(&raw) {
+                continue;
+            }
             envelopes.push(raw);
         }
     }
+    // A revision-0 page reads up to the scan cap ahead; `work` charges every
+    // row read (code audit round 1: the read-ahead is real RocksDB work).
 
     // More pages exist if we stopped at the page cap OR the storage batch was
     // truncated (there are rows we didn't fetch).
@@ -535,6 +568,7 @@ mod coverage_gap_tests {
         assert_eq!(scope_of(MessageType::Follow as u8), SCOPE_FOLLOWS);
         assert_eq!(scope_of(MessageType::SettingsSync as u8), 0, "encrypted settings never served");
         assert_eq!(scope_of(MessageType::KeyVaultSync as u8), 0, "key vault never served");
+        assert_eq!(scope_of(MessageType::KeyVaultSyncV2 as u8), 0, "key vault v2 never served");
     }
 
     /// B1 (audit, l2-node 0.151.0): identity envelopes are NEVER withheld
@@ -561,6 +595,7 @@ mod coverage_gap_tests {
             cursor: None,
             overlap_digest: Vec::new(),
             round: 0,
+            revision: 1,
         };
         let (resp, work) = build_response_metered(&storage, &req, 200);
         // Serve order: enc revokes first, then delegations/revocations.
@@ -601,6 +636,7 @@ mod coverage_gap_tests {
                 cursor: cursor.clone(),
                 overlap_digest: Vec::new(),
                 round: 0,
+                revision: 1,
             };
             // Page size 2 — every boundary is exercised.
             let resp = build_response(&storage, &req, 2);
@@ -618,7 +654,7 @@ mod coverage_gap_tests {
         // binding yet.
         let first = build_response(
             &storage,
-            &IdentitySyncRequest { wallet: wallet.to_string(), scopes: SCOPE_ENC_KEYS, cursor: None, overlap_digest: vec![], round: 0 },
+            &IdentitySyncRequest { wallet: wallet.to_string(), scopes: SCOPE_ENC_KEYS, cursor: None, overlap_digest: vec![], round: 0, revision: 1 },
             1,
         );
         assert_eq!(first.envelopes, vec![vec![3u8]]);
@@ -631,6 +667,7 @@ mod coverage_gap_tests {
                 cursor: Some(IdentityCursor { after_msg_type: 0x33, after_timestamp: 0, after_msg_id: [0; 32] }),
                 overlap_digest: vec![],
                 round: 0,
+                revision: 1,
             },
             10,
         );

@@ -189,6 +189,7 @@ enum RateCategory {
     ChannelInvite,     // 20 per hour
     PinUnpin,          // 20 per hour
     KeyVault,          // 10 per minute (E2E vault — debounced LWW republish)
+    KeyVaultV2,        // 10 per minute (vault v2 0x3A, l2-node 0.156.0)
     DeviceEnc,         // 10 per hour (audit final pre-mainnet W15)
     ChannelMembership, // 20 per hour (join/leave — audit final pre-mainnet Code Audit CRITICAL #1)
     ChannelCreate,     // 20 per hour (audit 2026-09-29 — see limits() doc comment)
@@ -250,6 +251,10 @@ impl RateCategory {
             // Legit clients publish a 4 s-debounced last-write-wins vault; 10/min is
             // generous for that while bounding the 2 MB-per-write storage churn.
             Self::KeyVault => RateLimits::flat(10, 60_000),
+            // Vault v2 (0x3A, l2-node 0.156.0): the same limit in its OWN
+            // category, so a v2 publish storm cannot starve v1 publishes
+            // (clients dual-write both) or anything else.
+            Self::KeyVaultV2 => RateLimits::flat(10, 60_000),
             // Audit final pre-mainnet W15: device (re)binding is a rare, manual user
             // action (setting up a new device, occasional key rotation) — not a
             // high-frequency pattern, unlike this previously fell into `Other`'s
@@ -318,6 +323,7 @@ impl RateCategory {
             MessageType::ChannelPinMessage | MessageType::ChannelUnpinMessage => Self::PinUnpin,
             MessageType::ProfileUpdate => Self::ProfileUpdate,
             MessageType::KeyVaultSync => Self::KeyVault,
+            MessageType::KeyVaultSyncV2 => Self::KeyVaultV2,
             MessageType::DeviceEncBinding | MessageType::DeviceEncRevoke => Self::DeviceEnc,
             MessageType::ChannelJoin | MessageType::ChannelLeave => Self::ChannelMembership,
             MessageType::ChannelCreate => Self::ChannelCreate,
@@ -366,7 +372,7 @@ pub(crate) fn channel_delete_claim_matches(claim: Option<&(String, u64)>, creato
 
 /// Max active encryption keys retained per wallet (protocol §2.4). Bounds the
 /// `device_enc_keys` directory and the multi-device wrap fan-out.
-const MAX_ENC_KEYS_PER_WALLET: usize = 10;
+pub(crate) const MAX_ENC_KEYS_PER_WALLET: usize = 10;
 
 /// Max per-device key envelopes retained per `key_scope` (all targets/devices/
 /// epochs). Bounds the `channel_keys` CF against a flood of envelopes addressed to
@@ -562,6 +568,9 @@ pub struct MessageRouter {
     /// stored (Step 3b). In memory only: a restart forgets it (replays are
     /// then evaluated, and rate-limited, normally again).
     unstored_key_envelopes: std::sync::Mutex<UnstoredKeyCache>,
+    /// Test-only override of `PQ_KEM_ACTIVATION_MS` (`set_pq_activation_ms`).
+    #[cfg(test)]
+    pq_activation_override: std::sync::Mutex<Option<u64>>,
     /// Shared with `NetworkService`/`MetricsCollector`/`AppState` (audit
     /// final pre-mainnet W35) — used here only to increment
     /// `failed_signature_verifications` on a Step 4b rejection, feeding the
@@ -614,13 +623,41 @@ pub const REACTION_TARGET_UNKNOWN_PREFIX: &str = "reaction_target_unknown: ";
 /// session evidence (neither progress nor taint): a ban / mute refusal
 /// (`is_moderation_refusal`) or a reaction to an unknown target.
 pub fn is_neutral_sync_refusal(reason: &str) -> bool {
-    is_moderation_refusal(reason) || reason.starts_with(REACTION_TARGET_UNKNOWN_PREFIX)
+    is_moderation_refusal(reason) || reason.starts_with(REACTION_TARGET_UNKNOWN_PREFIX) || is_pq_neutral_refusal(reason)
+}
+
+/// `true` for the enc-key directory refusals an honest identity-sync peer can
+/// cause (l2-node 0.156.0): the post-quantum ones plus `enc_key_revoked` and
+/// `enc_key_revocations_full`.
+pub fn is_enc_neutral_refusal(reason: &str) -> bool {
+    is_pq_neutral_refusal(reason)
+        || parse_key_envelope_rejection(reason)
+            .is_some_and(|(code, _)| matches!(code, ENC_KEY_REVOKED_CODE | ENC_KEY_REVOCATIONS_FULL_CODE))
+}
+
+/// `true` for the post-quantum refusals an honest peer can cause on a sync
+/// path (l2-node 0.156.0, protocol §8.1.6): a classic wrap at or after
+/// activation that a late-upgraded node still holds, and an algorithm id
+/// (`wrap_alg` / `kem_alg` / envelope `sig_alg`) a newer node knows and this
+/// one does not.
+/// Counted as neutral, never as a peer fault.
+pub fn is_pq_neutral_refusal(reason: &str) -> bool {
+    parse_key_envelope_rejection(reason).is_some_and(|(code, _)| {
+        matches!(
+            code,
+            KEY_WRAP_PQ_REQUIRED_CODE | UNSUPPORTED_WRAP_ALG_CODE | UNSUPPORTED_KEM_ALG_CODE | UNSUPPORTED_SIG_ALG_CODE
+        )
+    })
 }
 
 /// Prefix a step-7 rejection reason with its step label — except the
-/// internal-error reason, which stays exact so the API can classify it.
+/// internal-error reason and an `unsupported_sig_alg` refusal (an embedded
+/// invite / grant / bootstrap with an unknown `sig_alg`, l2-node 0.156.0),
+/// which stay exact so the API, gossip and the sync classifiers can read
+/// them. Other coded reasons keep the prefix their classification relies on.
 fn wrap_rejection(prefix: &str, e: String) -> String {
-    if e == INTERNAL_ERROR_REASON {
+    let unsupported_sig_alg = parse_key_envelope_rejection(&e).is_some_and(|(c, _)| c == UNSUPPORTED_SIG_ALG_CODE);
+    if e == INTERNAL_ERROR_REASON || unsupported_sig_alg {
         e
     } else {
         format!("{prefix}: {e}")
@@ -655,6 +692,236 @@ pub fn parse_key_envelope_rejection(reason: &str) -> Option<(&str, &str)> {
         None => (rest, ""),
     })
 }
+
+/// Verify a `DeviceEncBinding` / `DeviceEncRevoke` envelope's wallet claim
+/// (protocol §2.4) on `network`, deriving the wallet key from the author —
+/// the router's Step 4b check, callable without a router (the l2-node 0.156.0
+/// directory rebuild re-verifies every stored envelope with it: a pre-0.156
+/// node ignored unknown payload fields, so it could have stored a v1 claim
+/// with KEM fields a third party appended).
+pub(crate) fn verify_enc_claim(network: &str, envelope: &Envelope) -> Result<()> {
+    let key = crypto::address_to_verifying_key(&envelope.author).map_err(|e| anyhow::anyhow!("invalid author key: {e}"))?;
+    let sig = ed25519_dalek::Signature::from_slice(&envelope.signature).map_err(|e| anyhow::anyhow!("invalid signature bytes: {e}"))?;
+    verify_enc_claim_with(network, envelope, &key, &sig)
+}
+
+fn verify_enc_claim_with(
+    network: &str,
+    envelope: &Envelope,
+    wallet_key: &ed25519_dalek::VerifyingKey,
+    wallet_sig: &ed25519_dalek::Signature,
+) -> Result<()> {
+    let claim = match envelope.msg_type {
+        MessageType::DeviceEncBinding => {
+            let p: DeviceEncBindingPayload = rmp_serde::from_slice(&envelope.payload)
+                .context("DeviceEncBinding payload decode for signature verification")?;
+            MessageRouter::validate_hex32(&p.enc_pub, "enc_pub")?;
+            MessageRouter::validate_hex32(&p.device_id, "device_id")?;
+            // v2 (l2-node 0.156.0, protocol §2.4): a binding with KEM
+            // fields verifies ONLY against the v2 claim, one without
+            // them ONLY against v1 — no fallback between the two.
+            let kem = match (p.kem_alg, p.kem_pub.as_deref()) {
+                (None, None) => None,
+                (Some(alg), Some(kp)) => Some((alg, decode_kem_pub(alg, kp)?)),
+                _ => anyhow::bail!("kem_alg and kem_pub must be both present or both absent"),
+            };
+            enc_bind_claim(
+                network,
+                &p.enc_pub,
+                &p.device_id,
+                kem.as_ref().map(|(alg, kp)| (*alg, kp.as_slice())),
+                &envelope.author,
+                envelope.timestamp,
+            )
+        }
+        MessageType::DeviceEncRevoke => {
+            let p: DeviceEncRevokePayload = rmp_serde::from_slice(&envelope.payload)
+                .context("DeviceEncRevoke payload decode for signature verification")?;
+            MessageRouter::validate_hex32(&p.enc_pub, "enc_pub")?;
+            enc_revoke_claim(network, &p.enc_pub, &envelope.author, envelope.timestamp)
+        }
+        other => anyhow::bail!("{other:?} is not an enc-key directory message"),
+    };
+
+    signing::verify_klever_message(wallet_key, claim.as_bytes(), wallet_sig)
+        .map_err(|_| anyhow::anyhow!("DeviceEnc wallet claim signature invalid"))
+}
+
+
+/// Canonical `DeviceEncBinding` claim string (protocol §2.4), v1 without a
+/// KEM key, v2 with `(kem_alg, decoded kem_pub)`. Hex inputs are lowercased
+/// here; `kem_pub` enters only as the lowercase hex of its Keccak-256.
+pub(crate) fn enc_bind_claim(
+    network: &str,
+    enc_pub: &str,
+    device_id: &str,
+    kem: Option<(u8, &[u8])>,
+    wallet: &str,
+    ts: u64,
+) -> String {
+    let (enc_pub, device_id) = (enc_pub.to_ascii_lowercase(), device_id.to_ascii_lowercase());
+    match kem {
+        None => format!("ogmara-enc-bind:{network}:{enc_pub}:{device_id}:{wallet}:{ts}"),
+        Some((alg, kem_pub)) => format!(
+            "ogmara-enc-bind-v2:{network}:{enc_pub}:{device_id}:{alg}:{}:{wallet}:{ts}",
+            hex::encode(crypto::keccak256(kem_pub))
+        ),
+    }
+}
+
+/// Canonical `DeviceEncRevoke` claim string (protocol §2.4).
+fn enc_revoke_claim(network: &str, enc_pub: &str, wallet: &str, ts: u64) -> String {
+    format!("ogmara-enc-revoke:{network}:{}:{wallet}:{ts}", enc_pub.to_ascii_lowercase())
+}
+
+/// Claim id of a `DeviceEncBinding` / `DeviceEncRevoke` envelope: Keccak-256
+/// of the claim string its wallet signed (`DEVICE_ENC_CLAIMS`); `None`
+/// for any other type or an undecodable payload.
+pub(crate) fn enc_op_claim_id(network: &str, envelope: &Envelope) -> Option<[u8; 32]> {
+    match envelope.msg_type {
+        MessageType::DeviceEncBinding => {
+            let p: DeviceEncBindingPayload = rmp_serde::from_slice(&envelope.payload).ok()?;
+            enc_bind_claim_id(network, &envelope.author, envelope.timestamp, &p)
+        }
+        MessageType::DeviceEncRevoke => {
+            let p: DeviceEncRevokePayload = rmp_serde::from_slice(&envelope.payload).ok()?;
+            Some(crypto::keccak256(enc_revoke_claim(network, &p.enc_pub, &envelope.author, envelope.timestamp).as_bytes()))
+        }
+        _ => None,
+    }
+}
+
+/// Keccak-256 of a `DeviceEncBinding`'s canonical claim string: the
+/// directory's tie-break and `hist` dedup key (`enc_keys::Binding::claim_id`).
+/// The wallet signs exactly that string, so a third party re-encoding the
+/// envelope (hex case, msgpack form) gets a new `msg_id` but the same
+/// claim id (auditor round 2, W2). `None` for a malformed `kem_pub`.
+pub(crate) fn enc_bind_claim_id(
+    network: &str,
+    wallet: &str,
+    ts: u64,
+    payload: &DeviceEncBindingPayload,
+) -> Option<[u8; 32]> {
+    let kem = match (payload.kem_alg, payload.kem_pub.as_deref()) {
+        (None, None) => None,
+        (Some(alg), Some(kp)) => Some((alg, decode_kem_pub(alg, kp).ok()?)),
+        _ => return None,
+    };
+    let claim = enc_bind_claim(
+        network,
+        &payload.enc_pub,
+        &payload.device_id,
+        kem.as_ref().map(|(alg, kp)| (*alg, kp.as_slice())),
+        wallet,
+        ts,
+    );
+    Some(crypto::keccak256(claim.as_bytes()))
+}
+
+/// Decode and size-check a binding's `kem_pub` hex (§8.1.6): exactly
+/// `XWING768_PUB_LEN` bytes for `KEM_ALG_XWING768`; for an unknown
+/// algorithm any valid hex of at most `KEM_PUB_MAX_UNKNOWN_LEN` bytes (that
+/// one is refused as `unsupported_kem_alg` after its signature verified).
+/// Anything else is malformed (Invalid).
+pub(crate) fn decode_kem_pub(alg: u8, kem_pub_hex: &str) -> Result<Vec<u8>> {
+    if kem_pub_hex.len() > 2 * KEM_PUB_MAX_UNKNOWN_LEN {
+        anyhow::bail!("kem_pub too long");
+    }
+    let bytes = hex::decode(kem_pub_hex).map_err(|_| anyhow::anyhow!("kem_pub is not valid hex"))?;
+    if alg == KEM_ALG_XWING768 && bytes.len() != XWING768_PUB_LEN {
+        anyhow::bail!("kem_pub must be {XWING768_PUB_LEN} bytes for kem_alg {KEM_ALG_XWING768}");
+    }
+    if bytes.is_empty() {
+        anyhow::bail!("kem_pub is empty");
+    }
+    Ok(bytes)
+}
+
+/// Step-5a rejection code (l2-node 0.156.0): a `DeviceEncBinding` signed
+/// after an explicit revoke of the same `(wallet, enc_pub)`. The API answers
+/// `400 {"error":"enc_key_revoked"}`; the client must generate a new key.
+pub const ENC_KEY_REVOKED_CODE: &str = "enc_key_revoked";
+
+/// Step-5a rejection code (l2-node 0.156.0): a revoke that would create a
+/// new revoke record beyond `enc_keys::MAX_ENC_REVOKED_PER_WALLET`.
+pub const ENC_KEY_REVOCATIONS_FULL_CODE: &str = "enc_key_revocations_full";
+
+/// Add a hybrid wrap's `wrap_alg` and `kem_ct` (hex) to a `channel_keys`
+/// record (l2-node 0.156.0, both scopes). Absent for a classic wrap.
+fn insert_hybrid_wrap_fields(rec: &mut serde_json::Value, p: &ChannelKeyEnvelopePayload) {
+    if let (Some(alg), Some(ct), Some(obj)) = (p.wrap_alg, p.kem_ct.as_ref(), rec.as_object_mut()) {
+        obj.insert("wrap_alg".into(), serde_json::json!(alg));
+        obj.insert("kem_ct".into(), serde_json::json!(hex::encode(ct)));
+    }
+}
+
+/// `PQ_KEM_ACTIVATION_MS` (l2-node 0.156.0, protocol §8.1.6) on mainnet:
+/// hybrid-only from launch.
+pub const PQ_KEM_ACTIVATION_MS_MAINNET: u64 = 0;
+/// `PQ_KEM_ACTIVATION_MS` on testnet (and any non-mainnet network):
+/// `u64::MAX` = not set yet. Plan Phase 7 sets the instant when the testnet
+/// fleet and the clients are ready, compiled into that node release.
+pub const PQ_KEM_ACTIVATION_MS_TESTNET: u64 = u64::MAX;
+
+/// The compiled `PQ_KEM_ACTIVATION_MS` of `network`. Not an operator
+/// setting: every node and client of a network must use the same value.
+pub fn pq_kem_activation_ms(network: &str) -> u64 {
+    if network == "mainnet" {
+        PQ_KEM_ACTIVATION_MS_MAINNET
+    } else {
+        PQ_KEM_ACTIVATION_MS_TESTNET
+    }
+}
+
+/// Step-4b2 rejection codes (l2-node 0.156.0, protocol §8.1.6).
+pub const KEY_WRAP_PQ_REQUIRED_CODE: &str = "key_wrap_pq_required";
+/// A wrap with a `wrap_alg` this node does not know.
+pub const UNSUPPORTED_WRAP_ALG_CODE: &str = "unsupported_wrap_alg";
+
+/// An envelope `sig_alg` this node does not admit (l2-node 0.156.0,
+/// protocol §4.1.7). Refused at Step 2, never cached by `msg_id`.
+pub const UNSUPPORTED_SIG_ALG_CODE: &str = "unsupported_sig_alg";
+
+/// Gossip classes that cost a signature check only to end in `Ignore`
+/// (protocol §8.1.6 "Signature-check budget"), recognised from the decoded
+/// envelope before any signature work: a classic 0x61 or a legacy 0x60 at
+/// or after activation, a WELL-FORMED unknown `wrap_alg` (`kem_ct` of at most
+/// 4 KiB), a well-formed unknown `kem_alg` (`kem_pub` valid hex of at most 4
+/// KiB). Malformed envelopes are not in a class: they stay Invalid (Reject,
+/// P5 penalty) however many a peer sends.
+fn pq_sig_budget_class(env: &Envelope, activation_ms: u64) -> bool {
+    match env.msg_type {
+        MessageType::PrivateChannelKeyDistribution => env.timestamp >= activation_ms,
+        MessageType::ChannelKeyEnvelope => match rmp_serde::from_slice::<ChannelKeyEnvelopePayload>(&env.payload) {
+            Ok(p) => match (p.wrap_alg, p.kem_ct.as_ref()) {
+                (None, None) => env.timestamp >= activation_ms,
+                (Some(alg), Some(ct)) => alg != WRAP_ALG_XWING && ct.len() <= KEM_CT_MAX_UNKNOWN_LEN,
+                _ => false,
+            },
+            Err(_) => false,
+        },
+        MessageType::DeviceEncBinding => rmp_serde::from_slice::<DeviceEncBindingPayload>(&env.payload).is_ok_and(|p| {
+            match (p.kem_alg, p.kem_pub.as_deref()) {
+                (Some(alg), Some(kp)) => alg != KEM_ALG_XWING768 && decode_kem_pub(alg, kp).is_ok(),
+                _ => false,
+            }
+        }),
+        _ => false,
+    }
+}
+
+/// Rejection reason of an envelope dropped by the gossip signature-check
+/// budget (Step 3c; gossip `Ignore`, no score change).
+pub const PQ_SIG_BUDGET_EXCEEDED_REASON: &str = "post-quantum refusal class over the per-peer signature-check budget";
+
+#[cfg(test)]
+pub(crate) fn is_pq_sig_budget_class(raw: &[u8], activation_ms: u64) -> bool {
+    rmp_serde::from_slice::<Envelope>(raw).is_ok_and(|e| pq_sig_budget_class(&e, activation_ms))
+}
+
+/// Step-5a rejection code (l2-node 0.156.0, protocol §8.1.6): a binding
+/// with a `kem_alg` this node does not know.
+pub const UNSUPPORTED_KEM_ALG_CODE: &str = "unsupported_kem_alg";
 
 /// Prefix of the Step-6 rejection reason for the `KeyEnvelope` rate
 /// category; the decimal `retry_after_ms` follows. The API turns exactly
@@ -788,6 +1055,8 @@ impl MessageRouter {
             key_bucket_last_prune_ms: std::sync::atomic::AtomicU64::new(0),
             gossip_forced_prune_ms: std::sync::atomic::AtomicU64::new(0),
             unstored_key_envelopes: std::sync::Mutex::new(UnstoredKeyCache::default()),
+            #[cfg(test)]
+            pq_activation_override: std::sync::Mutex::new(None),
             rate_limits_config,
             registration_cache: DashMap::new(),
             pow,
@@ -852,6 +1121,10 @@ impl MessageRouter {
     /// backfilled, so the wrap would be lost for good (round-3 audit W2 and
     /// the sdk-js audit). They are enforced where the client is: at the
     /// home node's API / WebSocket ingress.
+    ///
+    /// Production gossip goes through `process_gossip_message_budgeted`
+    /// (l2-node 0.156.0); this unbudgeted form is for tests.
+    #[cfg(test)]
     pub fn process_gossip_message(&self, raw_bytes: &[u8]) -> RouteResult {
         self.process_message_inner(raw_bytes, Ingress::Gossip, None)
     }
@@ -887,7 +1160,26 @@ impl MessageRouter {
         self.process_message_inner(raw_bytes, Ingress::Gossip, Some(now_ms))
     }
 
+    /// Process a message received via gossip, with the per-peer signature-
+    /// check budget of protocol §8.1.6: for an envelope of a post-quantum
+    /// refusal class (`pq_sig_budget_class`) `budget` is asked once, before
+    /// any signature work; `false` drops it as `Rejected` (gossip `Ignore`)
+    /// without the signature check and without seen-caching.
+    pub fn process_gossip_message_budgeted(&self, raw_bytes: &[u8], budget: &mut dyn FnMut() -> bool) -> RouteResult {
+        self.process_message_budgeted(raw_bytes, Ingress::Gossip, None, Some(budget))
+    }
+
     fn process_message_inner(&self, raw_bytes: &[u8], ingress: Ingress, now_override: Option<u64>) -> RouteResult {
+        self.process_message_budgeted(raw_bytes, ingress, now_override, None)
+    }
+
+    fn process_message_budgeted(
+        &self,
+        raw_bytes: &[u8],
+        ingress: Ingress,
+        now_override: Option<u64>,
+        budget: Option<&mut dyn FnMut() -> bool>,
+    ) -> RouteResult {
         let is_sync = ingress == Ingress::Sync;
         // Step 1: Deserialize
         let envelope: Envelope = match rmp_serde::from_slice(raw_bytes) {
@@ -895,8 +1187,17 @@ impl MessageRouter {
             Err(e) => return RouteResult::Invalid(format!("deserialization failed: {}", e)),
         };
 
-        // Step 2: Validate envelope structure
+        // Step 2: Validate envelope structure. An unknown `sig_alg` on a
+        // well-formed envelope is refused, not Invalid (protocol §4.1.7: API
+        // 400, gossip Ignore, sync neutral) — before any signature work and
+        // before any msg_id-keyed cache (Step 3b), which it must never enter.
         if let Err(e) = envelope.validate_structure() {
+            if e == crate::messages::envelope::UNSUPPORTED_SIG_ALG_REASON {
+                return RouteResult::Rejected(key_envelope_rejection(
+                    UNSUPPORTED_SIG_ALG_CODE,
+                    "this node does not support the envelope's sig_alg",
+                ));
+            }
             return RouteResult::Invalid(format!("invalid envelope: {}", e));
         }
 
@@ -966,6 +1267,14 @@ impl MessageRouter {
             }
         }
 
+        // Step 3c (l2-node 0.156.0): the gossip signature-check budget for
+        // the post-quantum refusal classes, before any signature work.
+        if let Some(budget) = budget {
+            if pq_sig_budget_class(&envelope, self.pq_activation_ms()) && !budget() {
+                return RouteResult::Rejected(PQ_SIG_BUDGET_EXCEEDED_REASON.into());
+            }
+        }
+
         // Step 4a: Verify msg_id computation
         if let Err(e) = self.verify_msg_id(&envelope) {
             return RouteResult::Invalid(format!("invalid msg_id: {}", e));
@@ -978,6 +1287,14 @@ impl MessageRouter {
             // `FailedSignatureSpike` alert.
             self.counters.inc_failed_signature_verifications();
             return RouteResult::Invalid(format!("signature verification failed: {}", e));
+        }
+
+        // Step 4b2 (l2-node 0.156.0, protocol §8.1.6): hybrid key-wrap shape
+        // and the activation cutover — right after the signature, before
+        // identity, authorization, arbitration and rate limits, so a refusal
+        // consumes no rate-limit slot.
+        if let Err(result) = self.check_pq_wrap(&envelope, ingress, now_override.unwrap_or_else(wall_clock_ms)) {
+            return result;
         }
 
         // Step 4c: Resolve device key → wallet address for all subsequent operations.
@@ -1080,6 +1397,22 @@ impl MessageRouter {
                 "synced envelope timestamp in the future: {} vs now {}",
                 envelope.timestamp, now_ms
             ));
+        }
+
+        // Step 5a (l2-node 0.156.0): enc-key directory policy (see
+        // `check_enc_op`). Takes the process-wide `Storage::enc_key_lock` (the
+        // API and the network run separate router instances) and holds it
+        // to the end of this call: the check, the store and the apply of a
+        // binding or revoke form one critical section, so a concurrent revoke
+        // can never be overwritten by a binding that passed the check before
+        // it. Before Step 6 (a refusal consumes no rate-limit slot) and Step 8
+        // (a refused envelope is never stored or indexed for identity-sync).
+        // Over gossip a `Rejected` maps to Ignore: a relayer may not have seen
+        // the revoke.
+        let _enc_key_guard = matches!(envelope.msg_type, MessageType::DeviceEncBinding | MessageType::DeviceEncRevoke)
+            .then(|| self.storage.enc_key_lock());
+        if let Err(result) = self.check_enc_op(&envelope, &resolved_author, ingress) {
+            return result;
         }
 
         // Step 6 for key envelopes: local ingress only, two buckets, refused
@@ -1427,6 +1760,7 @@ impl MessageRouter {
             obj.insert("key_commitment".into(), serde_json::json!(hex::encode(c)));
             obj.insert("key_ts".into(), serde_json::json!(kts));
         }
+        insert_hybrid_wrap_fields(&mut rec, &p);
         let record = serde_json::to_vec(&rec)
             .map_err(|e| RouteResult::Rejected(internal_error("serialize key record", e)))?;
 
@@ -1510,23 +1844,11 @@ impl MessageRouter {
             return self.verify_device_enc_claim(envelope, &verifying_key, &signature);
         }
 
-        // Try Ogmara protocol format first (most common for L2 messages)
-        let ogmara_result = signing::verify_ogmara_message(
-            &verifying_key,
-            &self.network,
-            envelope.version,
-            envelope.msg_type_u8(),
-            &envelope.msg_id,
-            envelope.timestamp,
-            &envelope.payload,
-            &signature,
-        );
-
-        if ogmara_result.is_ok() {
-            return Ok(());
-        }
-
-        // Fall back to Klever message format (for wallet-signed messages)
+        // Both formats through the single dispatch point (protocol §4.1.7,
+        // l2-node 0.156.0), with the envelope's own `sig_alg` / `signer_pk`
+        // (an unknown algorithm was already refused at Step 2). Ogmara
+        // protocol format first (most common for L2 messages), then the
+        // Klever message format (wallet-signed messages) over the same bytes.
         let signed_bytes = signing::ogmara_signed_bytes(
             &self.network,
             envelope.version,
@@ -1535,13 +1857,21 @@ impl MessageRouter {
             envelope.timestamp,
             &envelope.payload,
         );
-        let klever_result = signing::verify_klever_message(
-            &verifying_key,
-            &signed_bytes,
-            &signature,
-        );
-
-        klever_result.map_err(|_| {
+        // The author key was decoded above; pass its bytes (code audit 3C
+        // N3: no second bech32 decode per format attempt).
+        let verify = |preimage| {
+            signing::verify_author_signature(
+                envelope.sig_alg,
+                verifying_key.as_bytes(),
+                envelope.signer_pk.as_deref(),
+                preimage,
+                &envelope.signature,
+            )
+        };
+        if verify(signing::AuthorPreimage::Ogmara(&signed_bytes)).is_ok() {
+            return Ok(());
+        }
+        verify(signing::AuthorPreimage::KleverMessage(&signed_bytes)).map_err(|_| {
             anyhow::anyhow!(
                 "signature verification failed for both formats (author={}, msg_type={:?}, ts={}, payload_len={}, sig_len={})",
                 envelope.author,
@@ -1653,38 +1983,7 @@ impl MessageRouter {
         wallet_key: &ed25519_dalek::VerifyingKey,
         wallet_sig: &ed25519_dalek::Signature,
     ) -> Result<()> {
-        let claim = match envelope.msg_type {
-            MessageType::DeviceEncBinding => {
-                let p: DeviceEncBindingPayload = rmp_serde::from_slice(&envelope.payload)
-                    .context("DeviceEncBinding payload decode for signature verification")?;
-                Self::validate_hex32(&p.enc_pub, "enc_pub")?;
-                Self::validate_hex32(&p.device_id, "device_id")?;
-                format!(
-                    "ogmara-enc-bind:{}:{}:{}:{}:{}",
-                    self.network,
-                    p.enc_pub.to_ascii_lowercase(),
-                    p.device_id.to_ascii_lowercase(),
-                    envelope.author,
-                    envelope.timestamp
-                )
-            }
-            MessageType::DeviceEncRevoke => {
-                let p: DeviceEncRevokePayload = rmp_serde::from_slice(&envelope.payload)
-                    .context("DeviceEncRevoke payload decode for signature verification")?;
-                Self::validate_hex32(&p.enc_pub, "enc_pub")?;
-                format!(
-                    "ogmara-enc-revoke:{}:{}:{}:{}",
-                    self.network,
-                    p.enc_pub.to_ascii_lowercase(),
-                    envelope.author,
-                    envelope.timestamp
-                )
-            }
-            _ => unreachable!("verify_device_enc_claim called for non-enc message type"),
-        };
-
-        signing::verify_klever_message(wallet_key, claim.as_bytes(), wallet_sig)
-            .map_err(|_| anyhow::anyhow!("DeviceEnc wallet claim signature invalid"))
+        verify_enc_claim_with(&self.network, envelope, wallet_key, wallet_sig)
     }
 
     /// Validate a hex string decodes to exactly 32 bytes (Ed25519/X25519 key).
@@ -1696,165 +1995,193 @@ impl MessageRouter {
         Ok(())
     }
 
-    /// True if an incoming enc-key op at `ts` is strictly newer than the existing
-    /// record for `key` (last-write-wins; an absent record counts as newer). This
-    /// is what prevents a replayed/stale bind or revoke from overwriting newer
-    /// state or resurrecting a revocation tombstone.
-    fn enc_key_is_newer(&self, key: &[u8], ts: u64) -> Result<bool> {
-        let existing_ts = self
-            .storage
-            .get_cf(schema::cf::DEVICE_ENC_KEYS, key)?
-            .and_then(|v| serde_json::from_slice::<serde_json::Value>(&v).ok())
-            .and_then(|r| r.get("ts").and_then(|t| t.as_u64()));
-        Ok(existing_ts.map_or(true, |existing| ts > existing))
+    /// The effective `PQ_KEM_ACTIVATION_MS` (a test may override it).
+    pub(crate) fn pq_activation_ms(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(v) = *self.pq_activation_override.lock().unwrap_or_else(|p| p.into_inner()) {
+            return v;
+        }
+        pq_kem_activation_ms(&self.network)
     }
 
-    /// Count active (non-revoked, non-tombstoned) enc keys for a wallet, excluding
-    /// `skip_enc_pub` so re-binding an existing key is not counted against the cap.
-    ///
-    /// Audit final pre-mainnet W15 note: this 256-row prefix scan is NOT ordered by
-    /// recency — `DEVICE_ENC_KEYS` keys embed `enc_pub` directly with no timestamp, so
-    /// `prefix_iter_cf` returns whichever 256 rows sort lexicographically first,
-    /// unrelated to age. If a wallet's TOTAL row count (active + tombstoned) ever
-    /// exceeds 256, this scan (and `plan_enc_key_supersede`'s identical one) could
-    /// silently miss real active/stale rows. Not independently hardened here (e.g. via
-    /// a maintained counter CF) because the DeviceEnc rate limit (10/hour, was 100/min)
-    /// plus the tombstone reaper (`reap_device_enc_tombstones`, `node.rs`) together
-    /// keep any wallet's realistic total row count far below 256 under both normal use
-    /// and the new, much lower abuse ceiling — this comment documents that dependency
-    /// so a future change to either doesn't silently reopen the 256-row blind spot.
-    fn count_active_enc_keys(&self, wallet: &str, skip_enc_pub: &str) -> Result<usize> {
-        let mut prefix = wallet.as_bytes().to_vec();
-        prefix.push(0xFF);
-        let entries = self
-            .storage
-            .prefix_iter_cf(schema::cf::DEVICE_ENC_KEYS, &prefix, 256)?;
-        let count = entries
-            .into_iter()
-            .filter_map(|(_, v)| serde_json::from_slice::<serde_json::Value>(&v).ok())
-            .filter(|r| {
-                let revoked = r.get("revoked").and_then(|b| b.as_bool()).unwrap_or(false);
-                let ep = r.get("enc_pub").and_then(|s| s.as_str()).unwrap_or("");
-                !revoked && ep != skip_enc_pub
-            })
-            .count();
-        Ok(count)
+    /// Test-only: run this router with another `PQ_KEM_ACTIVATION_MS`.
+    #[cfg(test)]
+    pub(crate) fn set_pq_activation_ms(&self, ms: u64) {
+        *self.pq_activation_override.lock().unwrap_or_else(|p| p.into_inner()) = Some(ms);
     }
 
-    /// Enforce one active `enc_pub` per `(wallet, device_id)` at bind time
-    /// (protocol §2.4). Scans the wallet's enc-key directory for OTHER active keys
-    /// bound to the same `device_id` and returns a supersede plan:
-    ///   - `newer_exists`: an active key for this device already has `ts >= ts`, so
-    ///     the incoming binding lost the last-write-wins race and must itself be
-    ///     stored as a revoked tombstone (a later replay can't resurrect it active).
-    ///   - `to_revoke`: directory keys of strictly-older active device keys to
-    ///     tombstone so the directory serves exactly one active `enc_pub` per device.
+    /// Step 4b2 (l2-node 0.156.0, protocol §8.1.6).
     ///
-    /// An empty `device_id` yields an empty plan — without a device identity we
-    /// cannot tell which prior keys belong to the same device, so we never supersede
-    /// (the per-wallet cap remains the only bound). The `>= ts` tie-break keeps the
-    /// already-stored key on an exact timestamp collision; this converges across
-    /// gossip replays because every node applies the same highest-ts-wins rule.
-    /// Side effects of a `DeviceEncBinding` that lost last-write-wins to a
-    /// newer record of its own key (l2-node 0.151.0, audit W3; see the
-    /// `DeviceEncBinding` apply arm). Tombstones the device's OLDER active
-    /// keys (`superseded_by` this key) and annotates a revoked record of this
-    /// key with `device_id` / `bound_ts` (the latest binding seen) for
-    /// `plan_enc_key_supersede`. Never activates anything.
-    fn apply_losing_enc_binding(
-        &self,
-        wallet: &str,
-        device_id: &str,
-        enc_pub: &str,
-        key: &[u8],
-        ts: u64,
-    ) -> Result<()> {
-        if device_id.is_empty() {
-            return Ok(());
-        }
-        let (_, to_revoke) = self.plan_enc_key_supersede(wallet, device_id, enc_pub, ts)?;
-        for (rk, old_enc) in &to_revoke {
-            let tomb = serde_json::json!({
-                "enc_pub": old_enc,
-                "device_id": device_id,
-                "ts": ts,
-                "revoked": true,
-                "revoked_at": ts,
-                "superseded_by": enc_pub,
-            });
-            self.storage.put_cf(schema::cf::DEVICE_ENC_KEYS, rk, tomb.to_string().as_bytes())?;
-        }
-        if let Some(raw) = self.storage.get_cf(schema::cf::DEVICE_ENC_KEYS, key)? {
-            if let Ok(serde_json::Value::Object(mut rec)) = serde_json::from_slice::<serde_json::Value>(&raw) {
-                let revoked = rec.get("revoked").and_then(|b| b.as_bool()).unwrap_or(false);
-                // Keep the LATEST binding time seen: the device held this key
-                // from then on, so every older binding of the device lost to it.
-                let later = rec.get("bound_ts").and_then(|t| t.as_u64()).is_none_or(|bt| ts > bt);
-                if revoked && later {
-                    rec.insert("device_id".into(), serde_json::json!(device_id));
-                    rec.insert("bound_ts".into(), serde_json::json!(ts));
-                    self.storage.put_cf(
-                        schema::cf::DEVICE_ENC_KEYS,
-                        key,
-                        serde_json::Value::Object(rec).to_string().as_bytes(),
-                    )?;
-                }
+    /// - v2 wrap shape: `wrap_alg`/`kem_ct` both or neither; `wrap_alg == 1`
+    ///   needs `kem_ct` of exactly 1120 bytes, an all-zero `eph_pub` and a
+    ///   48-byte `wrapped`. Violations are Invalid (gossip Reject).
+    /// - Unknown `wrap_alg` with `kem_ct` of at most 4 KiB: refused as
+    ///   `unsupported_wrap_alg` (gossip Ignore — a newer node may relay an
+    ///   algorithm this one does not know yet).
+    /// - DM-scope `key_ts`: a v2 DM wrap needs it (Invalid without); when
+    ///   present `0 < key_ts <= timestamp` (`key_commitment_invalid`).
+    /// - A classic 0x61 and a legacy 0x60 whose signed timestamp is at or
+    ///   after `PQ_KEM_ACTIVATION_MS` are refused as `key_wrap_pq_required`;
+    ///   the 0x61 outcome is seen-cached on live ingress (it depends only
+    ///   on the payload and the timestamp, both inside the msg_id).
+    fn check_pq_wrap(&self, envelope: &Envelope, ingress: Ingress, now_ms: u64) -> Result<(), RouteResult> {
+        let pq_required = || {
+            RouteResult::Rejected(key_envelope_rejection(
+                KEY_WRAP_PQ_REQUIRED_CODE,
+                "classic key wraps are refused from the post-quantum activation point; wrap hybrid (wrap_alg 1)",
+            ))
+        };
+        match envelope.msg_type {
+            MessageType::PrivateChannelKeyDistribution if envelope.timestamp >= self.pq_activation_ms() => {
+                Err(pq_required())
             }
-        }
-        Ok(())
-    }
-
-    fn plan_enc_key_supersede(
-        &self,
-        wallet: &str,
-        device_id: &str,
-        keep_enc_pub: &str,
-        ts: u64,
-    ) -> Result<(bool, Vec<(Vec<u8>, String)>)> {
-        if device_id.is_empty() {
-            return Ok((false, Vec::new()));
-        }
-        let mut prefix = wallet.as_bytes().to_vec();
-        prefix.push(0xFF);
-        let entries = self
-            .storage
-            .prefix_iter_cf(schema::cf::DEVICE_ENC_KEYS, &prefix, 256)?;
-        let mut newer_exists = false;
-        let mut to_revoke = Vec::new();
-        for (k, v) in entries {
-            let r = match serde_json::from_slice::<serde_json::Value>(&v) {
-                Ok(r) => r,
-                Err(_) => continue,
-            };
-            let r_dev = r.get("device_id").and_then(|s| s.as_str()).unwrap_or("");
-            let r_enc = r.get("enc_pub").and_then(|s| s.as_str()).unwrap_or("");
-            if r.get("revoked").and_then(|b| b.as_bool()).unwrap_or(false) {
-                // l2-node 0.151.0 (audit W3): a revoked key whose BINDING
-                // arrived after its revoke carries `bound_ts` — proof the
-                // device held that key from then on. A binding of the same
-                // device older than that was superseded by it, even though
-                // the newer key itself is revoked now (order-independent
-                // replay: identity-sync serves revokes before bindings).
-                let bound_ts = r.get("bound_ts").and_then(|t| t.as_u64());
-                if let Some(bt) = bound_ts {
-                    if !r_dev.is_empty() && r_dev == device_id && r_enc != keep_enc_pub && bt >= ts {
-                        newer_exists = true;
+            MessageType::ChannelKeyEnvelope => {
+                let Ok(p) = rmp_serde::from_slice::<ChannelKeyEnvelopePayload>(&envelope.payload) else {
+                    return Ok(()); // Step 7 reports the decode failure
+                };
+                match (p.wrap_alg, p.kem_ct.as_ref()) {
+                    (None, None) => {}
+                    (Some(WRAP_ALG_XWING), Some(ct)) => {
+                        if ct.len() != XWING_CT_LEN {
+                            return Err(RouteResult::Invalid(format!("kem_ct must be {XWING_CT_LEN} bytes")));
+                        }
+                        if p.eph_pub.iter().any(|&b| b != 0) {
+                            return Err(RouteResult::Invalid("eph_pub must be all-zero for wrap_alg 1".into()));
+                        }
+                        if p.wrapped.len() != validation::WRAPPED_KEY_LEN {
+                            return Err(RouteResult::Invalid("wrapped key must be 48 bytes".into()));
+                        }
+                    }
+                    (Some(_), Some(ct)) => {
+                        if ct.len() > KEM_CT_MAX_UNKNOWN_LEN {
+                            return Err(RouteResult::Invalid("kem_ct too long".into()));
+                        }
+                        return Err(RouteResult::Rejected(key_envelope_rejection(
+                            UNSUPPORTED_WRAP_ALG_CODE,
+                            "this node does not support the envelope's wrap_alg",
+                        )));
+                    }
+                    _ => {
+                        return Err(RouteResult::Invalid(
+                            "wrap_alg and kem_ct must be both present or both absent".into(),
+                        ))
                     }
                 }
-                continue;
+                if p.scope_kind == key_scope_kind::DM {
+                    match p.key_ts {
+                        None if p.wrap_alg.is_some() => {
+                            return Err(RouteResult::Invalid("a hybrid DM key wrap requires key_ts".into()));
+                        }
+                        Some(k) if k == 0 || k > envelope.timestamp => {
+                            return Err(RouteResult::Rejected(key_envelope_rejection(
+                                "key_commitment_invalid",
+                                "key_ts must satisfy 0 < key_ts <= envelope timestamp",
+                            )));
+                        }
+                        _ => {}
+                    }
+                }
+                if p.wrap_alg.is_none() && envelope.timestamp >= self.pq_activation_ms() {
+                    let refusal = pq_required();
+                    if ingress != Ingress::Sync {
+                        if let RouteResult::Rejected(r) = &refusal {
+                            self.unstored_key_envelopes
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .insert(envelope.msg_id, UnstoredOutcome::Rejected(r.clone()), now_ms);
+                        }
+                    }
+                    return Err(refusal);
+                }
+                Ok(())
             }
-            // Only collide with the SAME device's OTHER enc keys.
-            if r_dev.is_empty() || r_dev != device_id || r_enc == keep_enc_pub {
-                continue;
-            }
-            let r_ts = r.get("ts").and_then(|t| t.as_u64()).unwrap_or(0);
-            if r_ts >= ts {
-                newer_exists = true;
-            } else {
-                to_revoke.push((k, r_enc.to_string()));
+            _ => Ok(()),
+        }
+    }
+
+    /// Step 5a (l2-node 0.156.0): policy checks of the enc-key directory
+    /// messages, after the wallet signature verified (Step 4b) and BEFORE
+    /// the rate limits (Step 6), so a refused re-binding of a revoked key
+    /// cannot use up the slot the documented recovery (binding a NEW key)
+    /// needs. Runs under `Storage::enc_key_lock` (held to the end of the apply).
+    ///
+    /// `DeviceEncBinding`:
+    /// 1. An unknown `kem_alg` → `unsupported_kem_alg` — not Invalid: a newer
+    ///    node may relay an algorithm this one does not know yet (§8.1.6).
+    /// 2. Signed AFTER an explicit revoke of the same `(wallet, enc_pub)` →
+    ///    `enc_key_revoked`. A revoked key may be compromised; clients
+    ///    re-publish when their key is not listed, so without this a revoked
+    ///    key came back on the device's next start.
+    /// 3. LOCAL ingress only: a v2 binding re-using a KEM key a revoke retired,
+    ///    signed after that revoke → `enc_key_revoked` (the X25519 half of
+    ///    X-Wing comes from the KEM seed, not from `enc_pub`). Refusing it on
+    ///    gossip / sync would depend on arrival order (the key may be bound
+    ///    before the revoke arrives); there the directory just never serves a
+    ///    retired KEM key. Refusing it at the client's own node is safe: the
+    ///    envelope then never exists anywhere.
+    ///
+    /// `DeviceEncRevoke` creating a new revoke record when the wallet already
+    /// holds `MAX_ENC_REVOKED_PER_WALLET` → `enc_key_revocations_full`.
+    fn check_enc_op(&self, envelope: &Envelope, wallet: &str, ingress: Ingress) -> Result<(), RouteResult> {
+        let storage_err = |e: anyhow::Error| RouteResult::Rejected(internal_error("enc-key directory lookup", e));
+        // A re-encoded copy of an already accepted claim (hex case, msgpack
+        // form, extra map keys: the wallet signs the claim, not the bytes) is
+        // a Duplicate — not stored, not indexed, not relayed, and it never
+        // spends the wallet's rate-limit slots (security audit round 2, W1).
+        if let Some(id) = enc_op_claim_id(&self.network, envelope) {
+            if super::enc_keys::claim_envelope(&self.storage, wallet, &id)
+                .map_err(storage_err)?
+                .is_some_and(|first| first != envelope.msg_id)
+            {
+                return Err(RouteResult::Duplicate);
             }
         }
-        Ok((newer_exists, to_revoke))
+        match envelope.msg_type {
+            MessageType::DeviceEncBinding => {
+                let Ok(payload) = rmp_serde::from_slice::<DeviceEncBindingPayload>(&envelope.payload) else {
+                    return Ok(()); // Step 4b already decoded and verified it
+                };
+                if payload.kem_alg.is_some_and(|alg| alg != KEM_ALG_XWING768) {
+                    return Err(RouteResult::Rejected(key_envelope_rejection(
+                        UNSUPPORTED_KEM_ALG_CODE,
+                        "this node does not support the binding's kem_alg",
+                    )));
+                }
+                let revoked = || {
+                    RouteResult::Rejected(key_envelope_rejection(
+                        ENC_KEY_REVOKED_CODE,
+                        "this device encryption key was revoked and cannot be bound again; generate a new key",
+                    ))
+                };
+                let at = super::enc_keys::revoked_at(&self.storage, wallet, &payload.enc_pub).map_err(storage_err)?;
+                if at.is_some_and(|at| envelope.timestamp > at) {
+                    return Err(revoked());
+                }
+                if ingress == Ingress::Local {
+                    if let Some(hash) = payload.kem_pub.as_deref().and_then(super::enc_keys::kem_hash) {
+                        let at = super::enc_keys::kem_retired_at(&self.storage, wallet, &hash).map_err(storage_err)?;
+                        if at.is_some_and(|at| envelope.timestamp > at) {
+                            return Err(revoked());
+                        }
+                    }
+                }
+                Ok(())
+            }
+            MessageType::DeviceEncRevoke => {
+                let Ok(payload) = rmp_serde::from_slice::<DeviceEncRevokePayload>(&envelope.payload) else {
+                    return Ok(());
+                };
+                let known = super::enc_keys::revoked_at(&self.storage, wallet, &payload.enc_pub).map_err(storage_err)?;
+                if known.is_none() && super::enc_keys::revoked_full(&self.storage, wallet).map_err(storage_err)? {
+                    return Err(RouteResult::Rejected(key_envelope_rejection(
+                        ENC_KEY_REVOCATIONS_FULL_CODE,
+                        "this wallet holds the maximum number of revoked device encryption keys",
+                    )));
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Verify that the msg_id matches Keccak-256(author + payload + timestamp).
@@ -2391,6 +2718,14 @@ impl MessageRouter {
                 }
                 DeserializedPayload::KeyVaultSync(ref p) => {
                     validation::validate_key_vault_sync(p)?;
+                    validation::validate_synced_updated_at(
+                        p.updated_at,
+                        envelope.timestamp,
+                        validation::KEY_VAULT_UPDATED_AT_MAX_AHEAD_MS,
+                    )
+                }
+                DeserializedPayload::KeyVaultSyncV2(ref p) => {
+                    validation::validate_key_vault_sync_v2(p)?;
                     validation::validate_synced_updated_at(
                         p.updated_at,
                         envelope.timestamp,
@@ -3704,8 +4039,19 @@ impl MessageRouter {
         }
         let env: Envelope = rmp_serde::from_slice(raw)
             .map_err(|_| format!("embedded {:?} is not a valid envelope", expected))?;
-        env.validate_structure()
-            .map_err(|e| format!("embedded {:?}: {}", expected, e))?;
+        env.validate_structure().map_err(|e| {
+            // An unknown `sig_alg` stays a coded, neutral refusal through the
+            // outer join / grant / bootstrap (protocol §4.1.7: every ingest
+            // path), not a plain error a sync peer would be blamed for.
+            if e == crate::messages::envelope::UNSUPPORTED_SIG_ALG_REASON {
+                key_envelope_rejection(
+                    UNSUPPORTED_SIG_ALG_CODE,
+                    &format!("embedded {expected:?} uses a sig_alg this node does not support"),
+                )
+            } else {
+                format!("embedded {:?}: {}", expected, e)
+            }
+        })?;
         // Type confusion guard: an embedded proof must be EXACTLY the type
         // its slot expects (a join can't smuggle e.g. a ChannelAddModerator
         // as its "invite", and an invite can't nest another invite as its
@@ -5874,146 +6220,71 @@ impl MessageRouter {
                     debug!(author = %resolved_author, applied, ts, "Key vault synced");
                 }
             }
+            MessageType::KeyVaultSyncV2 => {
+                // Vault v2 (l2-node 0.156.0, protocol §2.5.1): exactly the
+                // 0x38 rule above, in its own CF. The v1 row is never touched.
+                if let Ok(payload) =
+                    rmp_serde::from_slice::<KeyVaultSyncV2Payload>(&envelope.payload)
+                {
+                    let ts = crate::storage::rocks::synced_lww_ts(payload.updated_at, envelope.timestamp);
+                    let applied = self.storage.store_key_vault_v2(
+                        resolved_author,
+                        ts,
+                        Some(crate::storage::rocks::SyncedOrigin {
+                            msg_id: envelope.msg_id,
+                            envelope_ts: envelope.timestamp,
+                        }),
+                        || crate::storage::rocks::key_vault_v2_blob(&payload),
+                    )?;
+                    debug!(author = %resolved_author, applied, ts, "Key vault v2 synced");
+                }
+            }
             MessageType::DeviceEncBinding => {
                 // P0 E2E (protocol §2.4): record a per-device X25519 encryption public
-                // key so senders can wrap message keys to each of this wallet's devices.
-                // The wallet signature over the canonical claim was verified at
-                // `verify_signature`. Apply last-write-wins so a replayed/stale binding
-                // can neither overwrite newer state (CRITICAL-2) nor resurrect a key a
-                // strictly-newer revoke tombstoned (CRITICAL-1); cap directory growth.
-                if let Ok(payload) =
-                    rmp_serde::from_slice::<DeviceEncBindingPayload>(&envelope.payload)
+                // key (and, l2-node 0.156.0, its X-Wing KEM key) so senders can wrap
+                // message keys to each of this wallet's devices. The wallet signature
+                // over the canonical claim was verified at `verify_signature`; the
+                // directory model (order-independent last-write-wins, absorbing
+                // revokes, recomputed supersede, the D6 KEM merge) lives in
+                // `messages::enc_keys`. Step 5a holds `Storage::enc_key_lock` through here.
+                if let Some((payload, claim_id)) =
+                    rmp_serde::from_slice::<DeviceEncBindingPayload>(&envelope.payload).ok().and_then(|p| {
+                        let id = enc_bind_claim_id(&self.network, &envelope.author, envelope.timestamp, &p)?;
+                        Some((p, id))
+                    })
                 {
                     let enc_pub = payload.enc_pub.to_ascii_lowercase();
                     let device_id = payload.device_id.to_ascii_lowercase();
-                    let key = schema::encode_device_enc_key(resolved_author, &enc_pub);
-                    if !self.enc_key_is_newer(&key, envelope.timestamp)? {
-                        // l2-node 0.151.0 (audit W3): this binding lost
-                        // last-write-wins to a newer record of the SAME key
-                        // (typically its revoke, which identity-sync now
-                        // serves first). It still proves the device held
-                        // this key from `ts` on, so (1) the device's older
-                        // keys are superseded exactly as if it had applied
-                        // in time order, and (2) a revoked record learns the
-                        // device and `bound_ts`, so a still-older binding of
-                        // the device arriving later is superseded too.
-                        self.apply_losing_enc_binding(resolved_author, &device_id, &enc_pub, &key, envelope.timestamp)?;
-                    } else {
-                        // §2.4 one-active-enc_pub-per-device: plan which prior keys
-                        // for THIS device this binding supersedes (and whether it
-                        // itself lost the LWW race against a newer key for the device).
-                        let (newer_exists, to_revoke) = self.plan_enc_key_supersede(
-                            resolved_author,
-                            &device_id,
-                            &enc_pub,
-                            envelope.timestamp,
-                        )?;
-                        if newer_exists {
-                            // A strictly-newer (or equal-ts) key for this device is
-                            // already active: store this binding as a tombstone so a
-                            // later replay cannot resurrect it as a second active key.
-                            let record = serde_json::json!({
-                                "enc_pub": enc_pub,
-                                "device_id": device_id,
-                                "ts": envelope.timestamp,
-                                "revoked": true,
-                                "revoked_at": envelope.timestamp,
-                                "superseded": true,
-                            });
-                            self.storage.put_cf(
-                                schema::cf::DEVICE_ENC_KEYS,
-                                &key,
-                                record.to_string().as_bytes(),
-                            )?;
-                            debug!(wallet = %resolved_author, %enc_pub, %device_id,
-                                "stale per-device enc binding superseded on arrival");
-                        } else {
-                            // Cap check counts current active keys; superseding this
-                            // device's older key frees a slot, so subtract those so a
-                            // legitimate rotation never trips the per-wallet cap.
-                            let active = self
-                                .count_active_enc_keys(resolved_author, &enc_pub)?
-                                .saturating_sub(to_revoke.len());
-                            if active >= MAX_ENC_KEYS_PER_WALLET {
-                                warn!(wallet = %resolved_author, active,
-                                    "enc-key cap reached; binding ignored");
-                            } else {
-                                // Tombstone the older enc_pub(s) for this device first,
-                                // then activate the new one — both writes happen only
-                                // once the cap check has passed.
-                                for (rk, old_enc) in &to_revoke {
-                                    let tomb = serde_json::json!({
-                                        "enc_pub": old_enc,
-                                        "device_id": device_id,
-                                        "ts": envelope.timestamp,
-                                        "revoked": true,
-                                        "revoked_at": envelope.timestamp,
-                                        "superseded_by": enc_pub,
-                                    });
-                                    self.storage.put_cf(
-                                        schema::cf::DEVICE_ENC_KEYS,
-                                        rk,
-                                        tomb.to_string().as_bytes(),
-                                    )?;
-                                }
-                                // l2-node 0.142.0: keep the wallet's binding
-                                // signature (verified at `verify_device_enc_claim`
-                                // over `ogmara-enc-bind:{network}:{enc_pub}:
-                                // {device_id}:{wallet}:{ts}`) so `GET enc-keys`
-                                // can serve it and clients can verify the key is
-                                // wallet-bound without trusting this node.
-                                // Additive JSON field: older rows simply lack it.
-                                let record = serde_json::json!({
-                                    "enc_pub": enc_pub,
-                                    "device_id": device_id,
-                                    "created_at": envelope.timestamp,
-                                    "ts": envelope.timestamp,
-                                    "revoked": false,
-                                    "wallet_signature": base64::Engine::encode(
-                                        &base64::engine::general_purpose::STANDARD,
-                                        &envelope.signature,
-                                    ),
-                                });
-                                self.storage.put_cf(
-                                    schema::cf::DEVICE_ENC_KEYS,
-                                    &key,
-                                    record.to_string().as_bytes(),
-                                )?;
-                                if to_revoke.is_empty() {
-                                    debug!(wallet = %resolved_author, %enc_pub,
-                                        "Device enc key bound");
-                                } else {
-                                    debug!(wallet = %resolved_author, %enc_pub, %device_id,
-                                        superseded = to_revoke.len(),
-                                        "Device enc key bound; superseded prior key(s)");
-                                }
-                            }
+                    let kem_pub = payload.kem_pub.as_deref().map(str::to_ascii_lowercase);
+                    let binding = super::enc_keys::Binding {
+                        enc_pub: &enc_pub,
+                        device_id: &device_id,
+                        ts: envelope.timestamp,
+                        claim_id,
+                        msg_id: envelope.msg_id,
+                        signature: &envelope.signature,
+                        kem: payload.kem_alg.zip(kem_pub.as_deref()),
+                    };
+                    let outcome = super::enc_keys::apply_binding(&self.storage, resolved_author, &binding, MAX_ENC_KEYS_PER_WALLET)?;
+                    match outcome {
+                        super::enc_keys::BindOutcome::Ignored => {
+                            warn!(wallet = %resolved_author, %enc_pub, "enc-key binding ignored (revoked after signing, or the active-key cap)")
                         }
+                        o => debug!(wallet = %resolved_author, %enc_pub, %device_id, outcome = ?o, "Device enc key binding applied"),
                     }
                 }
             }
             MessageType::DeviceEncRevoke => {
-                // Write a revocation TOMBSTONE (not a bare delete) so a replayed older
-                // binding cannot resurrect a retired key (CRITICAL-1). LWW-guarded.
+                // Absorbing (l2-node 0.156.0): the key is revoked for good
+                // whatever the arrival order; see `enc_keys::apply_revoke`.
                 if let Ok(payload) =
                     rmp_serde::from_slice::<DeviceEncRevokePayload>(&envelope.payload)
                 {
-                    let enc_pub = payload.enc_pub.to_ascii_lowercase();
-                    let key = schema::encode_device_enc_key(resolved_author, &enc_pub);
-                    if self.enc_key_is_newer(&key, envelope.timestamp)? {
-                        let record = serde_json::json!({
-                            "enc_pub": enc_pub,
-                            "ts": envelope.timestamp,
-                            "revoked": true,
-                            "revoked_at": envelope.timestamp,
-                        });
-                        self.storage.put_cf(
-                            schema::cf::DEVICE_ENC_KEYS,
-                            &key,
-                            record.to_string().as_bytes(),
-                        )?;
-                        debug!(wallet = %resolved_author, %enc_pub, "Device enc key revoked");
+                    // Step 4b decoded this payload, so the claim id exists.
+                    if let Some(id) = enc_op_claim_id(&self.network, envelope) {
+                        super::enc_keys::apply_revoke(&self.storage, resolved_author, &payload.enc_pub, envelope.timestamp, &id, &envelope.msg_id)?;
                     }
+                    debug!(wallet = %resolved_author, enc_pub = %payload.enc_pub, "Device enc key revoked");
                 }
             }
             MessageType::DeviceDelegation => {
@@ -6436,7 +6707,7 @@ impl MessageRouter {
                     // Store the opaque per-device wrapped key (first-write-wins). The
                     // node never decrypts it; the recipient device unwraps with its own
                     // X25519 enc privkey on retrieval.
-                    let record = serde_json::to_vec(&serde_json::json!({
+                    let mut rec = serde_json::json!({
                         "eph_pub": hex::encode(p.eph_pub),
                         "nonce": hex::encode(p.nonce),
                         "wrapped": hex::encode(&p.wrapped),
@@ -6447,8 +6718,15 @@ impl MessageRouter {
                         // l2-node 0.143.0: lets `GET /keys/{scope}?proof=1`
                         // serve the original signed envelope.
                         "msg_id": hex::encode(envelope.msg_id),
-                    }))
-                    .context("serializing channel key envelope")?;
+                    });
+                    // l2-node 0.156.0: DM `key_ts` is bound-checked (Step
+                    // 4b2), never arbitrated; served so clients can keep it
+                    // on re-wraps (protocol §8.1.6).
+                    if let (Some(kts), Some(obj)) = (p.key_ts, rec.as_object_mut()) {
+                        obj.insert("key_ts".into(), serde_json::json!(kts));
+                    }
+                    insert_hybrid_wrap_fields(&mut rec, &p);
+                    let record = serde_json::to_vec(&rec).context("serializing channel key envelope")?;
                     // DM keys are PER-SENDER (keyed by the publishing author so each
                     // participant's conv_key coexists). (Channel epoch keys are a single
                     // group key stored author-agnostically by Step 7h.)
@@ -6818,78 +7096,8 @@ mod enc_supersede_tests {
         )
     }
 
-    fn put_enc(r: &MessageRouter, wallet: &str, enc_pub: &str, device_id: &str, ts: u64, revoked: bool) {
-        let key = schema::encode_device_enc_key(wallet, enc_pub);
-        let rec = serde_json::json!({
-            "enc_pub": enc_pub,
-            "device_id": device_id,
-            "created_at": ts,
-            "ts": ts,
-            "revoked": revoked,
-        });
-        r.storage
-            .put_cf(schema::cf::DEVICE_ENC_KEYS, &key, rec.to_string().as_bytes())
-            .unwrap();
-    }
-
-    #[test]
-    fn supersedes_older_key_for_same_device() {
-        let (r, _d) = router();
-        let w = "klv1wallet";
-        put_enc(&r, w, "aa", "dev1", 100, false);
-        // A newer binding (ts=200) for the same device with a different enc_pub
-        // supersedes the older one and does not lose the LWW race.
-        let (newer, to_revoke) = r.plan_enc_key_supersede(w, "dev1", "bb", 200).unwrap();
-        assert!(!newer, "incoming is newer, should not be marked superseded");
-        assert_eq!(to_revoke.len(), 1);
-        assert_eq!(to_revoke[0].1, "aa");
-    }
-
-    #[test]
-    fn stale_binding_loses_to_newer_device_key() {
-        let (r, _d) = router();
-        let w = "klv1wallet";
-        put_enc(&r, w, "bb", "dev1", 200, false);
-        // An out-of-order replay (ts=100) for the same device must NOT revoke the
-        // newer active key; it loses the race and is flagged for tombstoning.
-        let (newer, to_revoke) = r.plan_enc_key_supersede(w, "dev1", "aa", 100).unwrap();
-        assert!(newer, "incoming is older, should be superseded on arrival");
-        assert!(to_revoke.is_empty());
-    }
-
-    #[test]
-    fn leaves_other_devices_untouched() {
-        let (r, _d) = router();
-        let w = "klv1wallet";
-        put_enc(&r, w, "aa", "dev1", 100, false);
-        put_enc(&r, w, "cc", "dev2", 100, false);
-        // Binding a new key for dev1 must not touch dev2's key.
-        let (newer, to_revoke) = r.plan_enc_key_supersede(w, "dev1", "bb", 200).unwrap();
-        assert!(!newer);
-        assert_eq!(to_revoke.len(), 1);
-        assert_eq!(to_revoke[0].1, "aa");
-    }
-
-    #[test]
-    fn ignores_revoked_and_rebind_of_same_key() {
-        let (r, _d) = router();
-        let w = "klv1wallet";
-        put_enc(&r, w, "aa", "dev1", 100, true); // already revoked
-        // Re-binding the SAME enc_pub (keep == record) is a no-op for supersede.
-        let (newer, to_revoke) = r.plan_enc_key_supersede(w, "dev1", "aa", 200).unwrap();
-        assert!(!newer);
-        assert!(to_revoke.is_empty());
-    }
-
-    #[test]
-    fn empty_device_id_never_supersedes() {
-        let (r, _d) = router();
-        let w = "klv1wallet";
-        put_enc(&r, w, "aa", "dev1", 100, false);
-        let (newer, to_revoke) = r.plan_enc_key_supersede(w, "", "bb", 200).unwrap();
-        assert!(!newer);
-        assert!(to_revoke.is_empty());
-    }
+    // The supersede planner tests moved to `messages::enc_keys::tests`
+    // (l2-node 0.156.0: supersede is recomputed per device there).
 
     fn now_ms() -> u64 {
         SystemTime::now()
@@ -6915,6 +7123,8 @@ mod enc_supersede_tests {
         let payload = DeviceEncBindingPayload {
             device_id: device_id.clone(),
             enc_pub: enc_pub.clone(),
+            kem_alg: None,
+            kem_pub: None,
         };
         let payload_bytes = rmp_serde::to_vec_named(&payload).unwrap();
 
@@ -6938,6 +7148,8 @@ mod enc_supersede_tests {
             payload: payload_bytes,
             signature: wallet_sig.to_bytes().to_vec(),
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         rmp_serde::to_vec_named(&envelope).unwrap()
     }
@@ -6963,7 +7175,7 @@ mod enc_supersede_tests {
                 format!("ogmara-enc-revoke:testnet:{}:{}:{}", enc_pub, wallet, ts),
             )
         } else {
-            let p = DeviceEncBindingPayload { device_id: device_id.to_string(), enc_pub: enc_pub.to_string() };
+            let p = DeviceEncBindingPayload { device_id: device_id.to_string(), enc_pub: enc_pub.to_string(), kem_alg: None, kem_pub: None };
             (
                 MessageType::DeviceEncBinding,
                 rmp_serde::to_vec_named(&p).unwrap(),
@@ -6982,15 +7194,32 @@ mod enc_supersede_tests {
             payload: payload_bytes,
             signature: sig.to_bytes().to_vec(),
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         })
         .unwrap()
     }
 
+    /// The directory state of a key: its `DEVICE_ENC_KEYS` row, or — since
+    /// l2-node 0.156.0 explicit revokes live in their own CF — its revoke
+    /// record marked `"revoked": true`.
     fn enc_row(r: &MessageRouter, wallet: &str, enc_pub: &str) -> Option<serde_json::Value> {
-        r.storage
-            .get_cf(schema::cf::DEVICE_ENC_KEYS, &schema::encode_device_enc_key(wallet, enc_pub))
-            .unwrap()
-            .map(|v| serde_json::from_slice(&v).unwrap())
+        let key = schema::encode_device_enc_key(wallet, enc_pub);
+        if let Some(v) = r.storage.get_cf(schema::cf::DEVICE_ENC_REVOKED, &key).unwrap() {
+            let mut v: serde_json::Value = serde_json::from_slice(&v).unwrap();
+            v["revoked"] = serde_json::json!(true);
+            return Some(v);
+        }
+        r.storage.get_cf(schema::cf::DEVICE_ENC_KEYS, &key).unwrap().map(|v| serde_json::from_slice(&v).unwrap())
+    }
+
+    /// `Some(revoked_at)` for an explicitly revoked key's `enc_row` view.
+    fn enc_row_revoked_at(v: &serde_json::Value) -> Option<u64> {
+        if v.get("revoked_explicit") == Some(&serde_json::json!(true)) {
+            v.get("revoked_at").and_then(|t| t.as_u64())
+        } else {
+            None
+        }
     }
 
     /// G1 (l2-node 0.151.0): a wallet's enc-key directory travels by
@@ -7007,7 +7236,7 @@ mod enc_supersede_tests {
         // later dev1 binds `x` (t+6). The responder ends with a superseded,
         // c revoked, x active. Revoke-first serving (and every other arrival
         // order of the bindings) must converge to the same directory.
-        let key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+        let key = crate::crypto::generate_keypair();
         let wallet = crypto::pubkey_to_address(&key.verifying_key()).unwrap();
         let t = now_ms();
         let (a, c, x) = ("a1".repeat(32), "c1".repeat(32), "e1".repeat(32));
@@ -7049,7 +7278,7 @@ mod enc_supersede_tests {
         use crate::network::identity_sync::{self as isync, IdentitySyncRequest};
         let (responder, _d1) = router();
         let (fresh, _d2) = router();
-        let key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+        let key = crate::crypto::generate_keypair();
         let wallet = crypto::pubkey_to_address(&key.verifying_key()).unwrap();
         let t = now_ms();
         let (a, b, c) = ("aa".repeat(32), "cc".repeat(32), "dd".repeat(32));
@@ -7070,6 +7299,7 @@ mod enc_supersede_tests {
             cursor: None,
             overlap_digest: Vec::new(),
             round: 0,
+            revision: 1,
         };
         // An old requester (no bit 8) gets no enc-key rows.
         let old = isync::build_response(&responder.storage, &req(isync::SCOPE_DELEGATIONS | isync::SCOPE_PROFILE | isync::SCOPE_FOLLOWS), 200);
@@ -7099,12 +7329,662 @@ mod enc_supersede_tests {
         assert_eq!(active(&fresh, &b), Some(false), "the revoked key stays revoked");
     }
 
+    /// Every permutation of `ops`, applied on the sync path to a fresh router.
+    fn enc_ops_in_every_order(ops: &[Vec<u8>], mut check: impl FnMut(&MessageRouter, &[usize])) {
+        fn perms(n: usize) -> Vec<Vec<usize>> {
+            if n == 0 {
+                return vec![vec![]];
+            }
+            let mut out = Vec::new();
+            for p in perms(n - 1) {
+                for i in 0..=p.len() {
+                    let mut q = p.clone();
+                    q.insert(i, n - 1);
+                    out.push(q);
+                }
+            }
+            out
+        }
+        for order in perms(ops.len()) {
+            let (r, _d) = router();
+            for &i in &order {
+                // A refused re-binding is `Rejected`; everything else applies.
+                let _ = r.process_synced_message(&ops[i]);
+            }
+            check(&r, &order);
+        }
+    }
+
+    fn is_active(r: &MessageRouter, wallet: &str, k: &str) -> Option<bool> {
+        enc_row(r, wallet, k).map(|v| v["revoked"] == serde_json::json!(false))
+    }
+
+    /// l2-node 0.156.0 (bot 0.41.0 spec audit W1): a revoked device enc key
+    /// stays revoked whatever the arrival order — including a re-binding of
+    /// the same key signed AFTER the revoke (what every client sends when
+    /// its key is not listed) and an older revoke arriving after a newer
+    /// binding (before 0.156.0 it lost last-write-wins).
+    #[test]
+    fn revoked_enc_key_stays_revoked_in_any_order() {
+        let key = crate::crypto::generate_keypair();
+        let wallet = crypto::pubkey_to_address(&key.verifying_key()).unwrap();
+        let t = now_ms();
+        let (a, dev) = ("a1".repeat(32), "11".repeat(32));
+        let ops = [
+            enc_op(&key, &a, &dev, t, false),
+            enc_op(&key, &a, "", t + 2, true),
+            enc_op(&key, &a, &dev, t + 5, false),
+        ];
+        enc_ops_in_every_order(&ops, |r, order| {
+            assert_eq!(is_active(r, &wallet, &a), Some(false), "order {order:?}: the key stays revoked");
+            assert_eq!(enc_row_revoked_at(&enc_row(r, &wallet, &a).unwrap()), Some(t + 2), "order {order:?}");
+        });
+    }
+
+    /// The device's NEW key is untouched by a refused re-binding of its
+    /// revoked old key, in every order of the legitimate history. (A
+    /// re-binding that reaches a node BEFORE the revoke can supersede the
+    /// new key there until the client re-publishes it — documented in
+    /// `apply_enc_revoke`; identity-sync serves revokes first.)
+    #[test]
+    fn refused_rebinding_does_not_supersede_the_devices_new_key() {
+        let key = crate::crypto::generate_keypair();
+        let wallet = crypto::pubkey_to_address(&key.verifying_key()).unwrap();
+        let t = now_ms();
+        let (a, b, dev) = ("a1".repeat(32), "b1".repeat(32), "11".repeat(32));
+        let history = [
+            enc_op(&key, &a, &dev, t, false),
+            enc_op(&key, &a, "", t + 1, true),
+            enc_op(&key, &b, &dev, t + 3, false),
+        ];
+        let rebind = enc_op(&key, &a, &dev, t + 5, false);
+        enc_ops_in_every_order(&history, |r, order| {
+            let res = r.process_synced_message(&rebind);
+            assert!(
+                matches!(&res, RouteResult::Rejected(m) if parse_key_envelope_rejection(m).map(|(c, _)| c) == Some(ENC_KEY_REVOKED_CODE)),
+                "order {order:?}: {res:?}"
+            );
+            assert_eq!(is_active(r, &wallet, &a), Some(false), "order {order:?}");
+            assert_eq!(is_active(r, &wallet, &b), Some(true), "order {order:?}: the new key stays active");
+        });
+    }
+
+    /// A binding signed BEFORE the revoke still applies as a losing binding
+    /// (it supersedes the device's older keys), and a binding signed after
+    /// it but received first leaves no legitimate binding once the revoke lands.
+    #[test]
+    fn revoke_keeps_only_legitimate_binding_times() {
+        let key = crate::crypto::generate_keypair();
+        let wallet = crypto::pubkey_to_address(&key.verifying_key()).unwrap();
+        let t = now_ms();
+        let (a, dev) = ("a1".repeat(32), "11".repeat(32));
+        // Legitimate: bound at t, revoked at t+2 → its legitimate binding is t
+        // in either order.
+        for first_revoke in [false, true] {
+            let (r, _d) = router();
+            let (bind, rev) = (enc_op(&key, &a, &dev, t, false), enc_op(&key, &a, "", t + 2, true));
+            for op in if first_revoke { [&rev, &bind] } else { [&bind, &rev] } {
+                assert!(matches!(r.process_synced_message(op), RouteResult::Accepted { .. }));
+            }
+            let bound = crate::messages::enc_keys::revoked_bound(&r.storage, &wallet, &a).unwrap();
+            assert_eq!(bound.map(|((ts, _), d)| (ts, d)), Some((t, dev.clone())), "revoke first: {first_revoke}");
+        }
+        // Signed after the revoke, received first: not a legitimate binding.
+        let (r, _d) = router();
+        assert!(matches!(r.process_synced_message(&enc_op(&key, &a, &dev, t + 5, false)), RouteResult::Accepted { .. }));
+        assert!(matches!(r.process_synced_message(&enc_op(&key, &a, "", t + 2, true)), RouteResult::Accepted { .. }));
+        assert_eq!(enc_row(&r, &wallet, &a).unwrap()["revoked"], serde_json::json!(true));
+        assert_eq!(crate::messages::enc_keys::revoked_bound(&r.storage, &wallet, &a).unwrap(), None);
+    }
+
+    /// Live API ingress answers a re-binding of a revoked key with the
+    /// machine-readable `enc_key_revoked` code and stores nothing; a fresh
+    /// key for the same device binds normally.
+    #[test]
+    fn api_rebinding_of_a_revoked_key_is_refused_with_a_code() {
+        let (r, _d) = router();
+        let key = crate::crypto::generate_keypair();
+        let wallet = crypto::pubkey_to_address(&key.verifying_key()).unwrap();
+        let t = now_ms();
+        let (a, b, dev) = ("a1".repeat(32), "b1".repeat(32), "11".repeat(32));
+        assert!(matches!(r.process_message(&enc_op(&key, &a, &dev, t, false)), RouteResult::Accepted { .. }));
+        assert!(matches!(r.process_message(&enc_op(&key, &a, "", t + 1, true)), RouteResult::Accepted { .. }));
+        let rebind = enc_op(&key, &a, &dev, t + 2, false);
+        match r.process_message(&rebind) {
+            RouteResult::Rejected(m) => assert_eq!(parse_key_envelope_rejection(&m).map(|(c, _)| c), Some(ENC_KEY_REVOKED_CODE)),
+            other => panic!("expected enc_key_revoked, got {other:?}"),
+        }
+        let env: Envelope = rmp_serde::from_slice(&rebind).unwrap();
+        assert!(r.storage.get_message(&env.msg_id).unwrap().is_none(), "a refused binding is not stored");
+        assert!(matches!(r.process_message(&enc_op(&key, &b, &dev, t + 3, false)), RouteResult::Accepted { .. }));
+        assert_eq!(is_active(&r, &wallet, &b), Some(true));
+    }
+
+    /// Rows written before 0.156.0 carry no `revoked_explicit` flag: a
+    /// revoke-arm row counts as explicit, a supersede tombstone does not
+    /// (a device may rotate back to a key it rotated away from).
+    #[test]
+    fn pre_0_156_rows_are_classified_by_their_supersede_marker() {
+        let (r, _d) = router();
+        let key = crate::crypto::generate_keypair();
+        let wallet = crypto::pubkey_to_address(&key.verifying_key()).unwrap();
+        let t = now_ms();
+        let (a, b, dev) = ("a1".repeat(32), "b1".repeat(32), "11".repeat(32));
+        let put = |k: &str, v: serde_json::Value| {
+            r.storage
+                .put_cf(schema::cf::DEVICE_ENC_KEYS, &schema::encode_device_enc_key(&wallet, k), v.to_string().as_bytes())
+                .unwrap();
+        };
+        put(&a, serde_json::json!({"enc_pub": a, "ts": t - 10, "revoked": true, "revoked_at": t - 10}));
+        put(&b, serde_json::json!({"enc_pub": b, "device_id": dev, "ts": t - 10, "revoked": true, "revoked_at": t - 10, "superseded_by": "cc"}));
+        assert!(matches!(r.process_message(&enc_op(&key, &a, &dev, t, false)), RouteResult::Rejected(_)));
+        assert!(matches!(r.process_message(&enc_op(&key, &b, &dev, t + 1, false)), RouteResult::Accepted { .. }));
+        assert_eq!(is_active(&r, &wallet, &b), Some(true));
+    }
+
+    /// The startup rebuild (l2-node 0.156.0) repairs pre-0.156 damage from
+    /// the stored signed envelopes alone: a revoke row the old reaper
+    /// deleted, a key re-bound after its revoke, and the device's newer key
+    /// that re-binding superseded (code audit round 1, finding 3).
+    #[test]
+    fn rebuild_repairs_pre_0_156_directory_damage() {
+        let (r, _d) = router();
+        let key = crate::crypto::generate_keypair();
+        let wallet = crypto::pubkey_to_address(&key.verifying_key()).unwrap();
+        let t = now_ms();
+        let (a, b, c, dev) = ("a1".repeat(32), "b1".repeat(32), "c1".repeat(32), "11".repeat(32));
+        let ops = [
+            enc_op(&key, &a, &dev, t, false),
+            enc_op(&key, &a, "", t + 1, true),
+            enc_op(&key, &b, &dev, t + 3, false),
+            enc_op(&key, &c, &"22".repeat(32), t + 2, false),
+            enc_op(&key, &c, "", t + 4, true),
+        ];
+        for op in &ops {
+            assert!(matches!(r.process_synced_message(op), RouteResult::Accepted { .. }));
+        }
+        // What a pre-0.156 node holds after `a` was re-published at t+5 and
+        // the reaper ran: no revoke records, `a` active (re-bound, no
+        // msg_id), `b` tombstoned by it, `c`'s revoke row reaped.
+        let k = |e: &str| schema::encode_device_enc_key(&wallet, e);
+        for e in [&a, &c] {
+            r.storage.delete_cf(schema::cf::DEVICE_ENC_REVOKED, &k(e)).unwrap();
+        }
+        for (kk, _) in r.storage.prefix_iter_cf(schema::cf::DEVICE_ENC_RETIRED_KEM, &[], 100).unwrap() {
+            r.storage.delete_cf(schema::cf::DEVICE_ENC_RETIRED_KEM, &kk).unwrap();
+        }
+        let put = |e: &str, v: serde_json::Value| r.storage.put_cf(schema::cf::DEVICE_ENC_KEYS, &k(e), v.to_string().as_bytes()).unwrap();
+        put(&a, serde_json::json!({"enc_pub": a, "device_id": dev, "ts": t + 5, "revoked": false}));
+        put(&b, serde_json::json!({"enc_pub": b, "device_id": dev, "ts": t + 5, "revoked": true, "revoked_at": t + 5, "superseded_by": a}));
+        // The re-binding of `a` is a stored envelope on such a node too.
+        let rebind = enc_op(&key, &a, &dev, t + 5, false);
+        let env: Envelope = rmp_serde::from_slice(&rebind).unwrap();
+        r.storage.store_message(&env.msg_id, &rebind).unwrap();
+        r.storage
+            .put_cf(schema::cf::IDENTITY_ENVELOPES, &schema::encode_identity_envelope_key(&wallet, 0x36, t + 5, &env.msg_id), &[])
+            .unwrap();
+        assert_eq!(crate::node::rebuild_enc_key_directory(&r.storage, "testnet").unwrap(), (2, 4));
+        assert_eq!(enc_row(&r, &wallet, &a).and_then(|v| enc_row_revoked_at(&v)), Some(t + 1));
+        assert_eq!(enc_row(&r, &wallet, &c).and_then(|v| enc_row_revoked_at(&v)), Some(t + 4));
+        assert_eq!(is_active(&r, &wallet, &b), Some(true), "the superseded newer key is active again");
+        let row_b = enc_row(&r, &wallet, &b).unwrap();
+        assert!(row_b.get("claim_id").is_some() && row_b.get("wallet_signature").is_some(), "rebuilt from its envelope: {row_b}");
+        assert!(r.storage.get_stat(schema::state_keys::ENC_KEY_DIRECTORY_REBUILT_V1).unwrap() > 0);
+        // Idempotent.
+        assert_eq!(crate::node::rebuild_enc_key_directory(&r.storage, "testnet").unwrap(), (2, 4));
+        assert_eq!(is_active(&r, &wallet, &b), Some(true));
+    }
+
+    /// Security audit round 1, finding 2: the rebuild re-verifies every
+    /// stored envelope. A v1 binding with KEM fields appended by a third
+    /// party (a pre-0.156 node ignored them and stored it) is skipped and
+    /// dropped from the identity index; the genuine binding is kept.
+    #[test]
+    fn rebuild_skips_and_unindexes_forged_stored_bindings() {
+        let (r, _d) = router();
+        let key = crate::crypto::generate_keypair();
+        let wallet = crypto::pubkey_to_address(&key.verifying_key()).unwrap();
+        let t = now_ms();
+        let (a, dev) = ("a1".repeat(32), "11".repeat(32));
+        let genuine = enc_op(&key, &a, &dev, t, false);
+        assert!(matches!(r.process_synced_message(&genuine), RouteResult::Accepted { .. }));
+        // The forgery: same wallet signature, payload + appended KEM key.
+        let mut env: Envelope = rmp_serde::from_slice(&genuine).unwrap();
+        let p = DeviceEncBindingPayload {
+            device_id: dev.clone(),
+            enc_pub: a.clone(),
+            kem_alg: Some(1),
+            kem_pub: Some(hex::encode(kem_bytes(3))),
+        };
+        env.payload = rmp_serde::to_vec_named(&p).unwrap();
+        env.msg_id = crypto::compute_msg_id("testnet", &key.verifying_key().to_bytes(), &env.payload, t);
+        let raw = rmp_serde::to_vec_named(&env).unwrap();
+        assert!(matches!(r.process_synced_message(&raw), RouteResult::Invalid(_)), "0.156 refuses it live");
+        r.storage.store_message(&env.msg_id, &raw).unwrap();
+        let idx = schema::encode_identity_envelope_key(&wallet, 0x36, t, &env.msg_id);
+        r.storage.put_cf(schema::cf::IDENTITY_ENVELOPES, &idx, &[]).unwrap();
+        assert_eq!(crate::node::rebuild_enc_key_directory(&r.storage, "testnet").unwrap(), (0, 1));
+        let row = enc_row(&r, &wallet, &a).unwrap();
+        assert!(row.get("kem_pub").is_none(), "the forged KEM key is never applied: {row}");
+        assert!(r.storage.get_cf(schema::cf::IDENTITY_ENVELOPES, &idx).unwrap().is_none(), "no longer served");
+    }
+
+    /// Security audit round 2, W1: a pre-0.156 node stored every re-encoded
+    /// copy of a claim. The rebuild records the first one per claim and stops
+    /// serving the rest.
+    #[test]
+    fn rebuild_unindexes_stored_copies_of_one_claim() {
+        let (r, _d) = router();
+        let key = crate::crypto::generate_keypair();
+        let wallet = crypto::pubkey_to_address(&key.verifying_key()).unwrap();
+        let t = now_ms();
+        let (a, dev) = ("a1".repeat(32), "11".repeat(32));
+        let genuine = enc_op(&key, &a, &dev, t, false);
+        assert!(matches!(r.process_synced_message(&genuine), RouteResult::Accepted { .. }));
+        // A pre-0.156 node: no claim index, and a copy in the positional form.
+        for (kk, _) in r.storage.prefix_iter_cf(schema::cf::DEVICE_ENC_CLAIMS, &[], 100).unwrap() {
+            r.storage.delete_cf(schema::cf::DEVICE_ENC_CLAIMS, &kk).unwrap();
+        }
+        let mut env: Envelope = rmp_serde::from_slice(&genuine).unwrap();
+        env.payload = rmp_serde::to_vec(&rmp_serde::from_slice::<DeviceEncBindingPayload>(&env.payload).unwrap()).unwrap();
+        env.msg_id = crypto::compute_msg_id("testnet", &key.verifying_key().to_bytes(), &env.payload, t);
+        r.storage.store_message(&env.msg_id, &rmp_serde::to_vec_named(&env).unwrap()).unwrap();
+        r.storage.put_cf(schema::cf::IDENTITY_ENVELOPES, &schema::encode_identity_envelope_key(&wallet, 0x36, t, &env.msg_id), &[]).unwrap();
+        let mut prefix = wallet.as_bytes().to_vec();
+        prefix.push(0xFF);
+        assert_eq!(r.storage.prefix_iter_cf(schema::cf::IDENTITY_ENVELOPES, &prefix, 10).unwrap().len(), 2);
+        assert_eq!(crate::node::rebuild_enc_key_directory(&r.storage, "testnet").unwrap(), (0, 1));
+        assert_eq!(r.storage.prefix_iter_cf(schema::cf::IDENTITY_ENVELOPES, &prefix, 10).unwrap().len(), 1, "one envelope per claim served");
+    }
+
+    /// The rebuild resumes after the last finished wallet.
+    #[test]
+    fn rebuild_resumes_from_its_cursor() {
+        let (r, _d) = router();
+        let t = now_ms();
+        let mut wallets = Vec::new();
+        for _ in 0..2 {
+            let key = crate::crypto::generate_keypair();
+            let wallet = crypto::pubkey_to_address(&key.verifying_key()).unwrap();
+            assert!(matches!(r.process_synced_message(&enc_op(&key, &"a1".repeat(32), &"11".repeat(32), t, false)), RouteResult::Accepted { .. }));
+            wallets.push(wallet);
+        }
+        wallets.sort();
+        r.storage.put_cf(schema::cf::NODE_STATE, schema::state_keys::ENC_KEY_DIRECTORY_REBUILD_CURSOR, wallets[0].as_bytes()).unwrap();
+        assert_eq!(crate::node::rebuild_enc_key_directory(&r.storage, "testnet").unwrap(), (0, 1), "only the second wallet");
+        assert!(r.storage.get_cf(schema::cf::NODE_STATE, schema::state_keys::ENC_KEY_DIRECTORY_REBUILD_CURSOR).unwrap().is_none());
+    }
+
+    /// Code audit round 1, finding 3 (live order): a re-binding of a revoked
+    /// key signed after the revoke never leaves the device's newer key
+    /// superseded, in ANY arrival order (all 24).
+    #[test]
+    fn rebinding_after_revoke_never_strands_the_devices_new_key() {
+        let key = crate::crypto::generate_keypair();
+        let wallet = crypto::pubkey_to_address(&key.verifying_key()).unwrap();
+        let t = now_ms();
+        let (a, b, dev) = ("a1".repeat(32), "b1".repeat(32), "11".repeat(32));
+        let ops = [
+            enc_op(&key, &a, &dev, t, false),
+            enc_op(&key, &a, "", t + 1, true),
+            enc_op(&key, &b, &dev, t + 3, false),
+            enc_op(&key, &a, &dev, t + 5, false),
+        ];
+        enc_ops_in_every_order(&ops, |r, order| {
+            assert_eq!(enc_row(r, &wallet, &a).and_then(|v| enc_row_revoked_at(&v)), Some(t + 1), "order {order:?}");
+            assert_eq!(is_active(r, &wallet, &b), Some(true), "order {order:?}: the new key stays active");
+        });
+    }
+
+    /// Code audit round 1, finding 1: equal-timestamp bindings of one device
+    /// are decided by claim_id in every order, also when one of them is revoked.
+    #[test]
+    fn equal_timestamp_bindings_converge_with_a_revoke() {
+        let key = crate::crypto::generate_keypair();
+        let wallet = crypto::pubkey_to_address(&key.verifying_key()).unwrap();
+        let t = now_ms();
+        let dev = "11".repeat(32);
+        let (x, y) = ("aa".repeat(32), "bb".repeat(32));
+        let (bx, by) = (enc_op(&key, &x, &dev, t, false), enc_op(&key, &y, &dev, t, false));
+        let id = |raw: &[u8]| {
+            let env = rmp_serde::from_slice::<Envelope>(raw).unwrap();
+            let p: DeviceEncBindingPayload = rmp_serde::from_slice(&env.payload).unwrap();
+            enc_bind_claim_id("testnet", &wallet, env.timestamp, &p).unwrap()
+        };
+        // `lo` has the lower claim_id; revoke it.
+        let (lo, hi) = if id(&bx) < id(&by) { (&x, &y) } else { (&y, &x) };
+        let ops = [bx.clone(), by.clone(), enc_op(&key, lo, "", t + 5, true)];
+        enc_ops_in_every_order(&ops, |r, order| {
+            assert_eq!(is_active(r, &wallet, hi), Some(true), "order {order:?}");
+        });
+        // Revoking the WINNER leaves the loser superseded (the revoked key's
+        // legitimate binding still counts for the device), in every order.
+        let ops = [bx, by, enc_op(&key, hi, "", t + 5, true)];
+        enc_ops_in_every_order(&ops, |r, order| {
+            assert_eq!(is_active(r, &wallet, lo), Some(false), "order {order:?}");
+        });
+    }
+
+    /// A wallet-signed v2 `DeviceEncBinding` (l2-node 0.156.0). `claim_kem`
+    /// overrides what the SIGNED claim says (None = sign the v1 claim) so
+    /// tests can build mismatches; normally it equals the payload's KEM.
+    fn enc_bind_v2(
+        wallet_key: &ed25519_dalek::SigningKey,
+        enc_pub: &str,
+        device_id: &str,
+        ts: u64,
+        payload_kem: (Option<u8>, Option<String>),
+        claim_kem: Option<(u8, Vec<u8>)>,
+    ) -> Vec<u8> {
+        let wallet = crypto::pubkey_to_address(&wallet_key.verifying_key()).unwrap();
+        let p = DeviceEncBindingPayload {
+            device_id: device_id.to_string(),
+            enc_pub: enc_pub.to_string(),
+            kem_alg: payload_kem.0,
+            kem_pub: payload_kem.1,
+        };
+        let payload_bytes = rmp_serde::to_vec_named(&p).unwrap();
+        let claim = enc_bind_claim("testnet", enc_pub, device_id, claim_kem.as_ref().map(|(a, k)| (*a, k.as_slice())), &wallet, ts);
+        let sig = signing::sign_klever_message(wallet_key, claim.as_bytes());
+        let msg_id = crypto::compute_msg_id("testnet", &wallet_key.verifying_key().to_bytes(), &payload_bytes, ts);
+        rmp_serde::to_vec_named(&Envelope {
+            version: crate::messages::envelope::PROTOCOL_VERSION,
+            msg_type: MessageType::DeviceEncBinding,
+            msg_id,
+            author: wallet,
+            timestamp: ts,
+            lamport_ts: 0,
+            payload: payload_bytes,
+            signature: sig.to_bytes().to_vec(),
+            relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
+        })
+        .unwrap()
+    }
+
+    /// A well-formed v2 binding of `kem` (1216 bytes) for X-Wing-768.
+    fn v2(wallet_key: &ed25519_dalek::SigningKey, enc_pub: &str, device_id: &str, ts: u64, kem: &[u8]) -> Vec<u8> {
+        enc_bind_v2(wallet_key, enc_pub, device_id, ts, (Some(1), Some(hex::encode(kem))), Some((1, kem.to_vec())))
+    }
+
+    fn kem_bytes(fill: u8) -> Vec<u8> {
+        vec![fill; XWING768_PUB_LEN]
+    }
+
+    /// §2.4 / §8.1.6 binding validation: v2 claim only for v2 payloads, v1
+    /// only for v1, both-or-neither, exact length, unknown alg refused
+    /// (not Invalid) only after its signature verified.
+    #[test]
+    fn v2_binding_validation() {
+        let (r, _d) = router();
+        let key = crate::crypto::generate_keypair();
+        let wallet = crypto::pubkey_to_address(&key.verifying_key()).unwrap();
+        let t = now_ms();
+        let (a, dev) = ("a1".repeat(32), "11".repeat(32));
+        let k = kem_bytes(7);
+        let kh = Some(hex::encode(&k));
+        let invalid = |res: RouteResult| matches!(res, RouteResult::Invalid(_));
+        // v2 payload signed over the v1 claim; v1 payload signed over v2.
+        assert!(invalid(r.process_message(&enc_bind_v2(&key, &a, &dev, t, (Some(1), kh.clone()), None))));
+        assert!(invalid(r.process_message(&enc_bind_v2(&key, &a, &dev, t + 1, (None, None), Some((1, k.clone()))))));
+        // Both-or-neither.
+        assert!(invalid(r.process_message(&enc_bind_v2(&key, &a, &dev, t + 2, (Some(1), None), Some((1, k.clone()))))));
+        assert!(invalid(r.process_message(&enc_bind_v2(&key, &a, &dev, t + 3, (None, kh.clone()), Some((1, k.clone()))))));
+        // Wrong length for X-Wing-768.
+        let short = k[..1215].to_vec();
+        assert!(invalid(r.process_message(&enc_bind_v2(&key, &a, &dev, t + 4, (Some(1), Some(hex::encode(&short))), Some((1, short))))));
+        // Unknown alg: bad signature → Invalid; good signature → unsupported_kem_alg.
+        let other = vec![3u8; 100];
+        assert!(invalid(r.process_message(&enc_bind_v2(&key, &a, &dev, t + 5, (Some(2), Some(hex::encode(&other))), Some((1, k.clone()))))));
+        match r.process_message(&enc_bind_v2(&key, &a, &dev, t + 6, (Some(2), Some(hex::encode(&other))), Some((2, other.clone())))) {
+            RouteResult::Rejected(m) => assert_eq!(parse_key_envelope_rejection(&m).map(|(c, _)| c), Some(UNSUPPORTED_KEM_ALG_CODE)),
+            other => panic!("expected unsupported_kem_alg, got {other:?}"),
+        }
+        assert!(enc_row(&r, &wallet, &a).is_none(), "nothing stored so far");
+        // A good v2 binding.
+        assert!(matches!(r.process_message(&v2(&key, &a, &dev, t + 7, &k)), RouteResult::Accepted { .. }));
+        let row = enc_row(&r, &wallet, &a).unwrap();
+        assert_eq!(row["claim_version"], 2);
+        assert_eq!(row["kem_alg"], 1);
+        assert_eq!(row["kem_pub"], serde_json::json!(hex::encode(&k)));
+        assert_eq!(row["kem_ts"], serde_json::json!(t + 7));
+        assert_eq!(row["kem_wallet_signature"], row["wallet_signature"], "the classic winner set the KEM key");
+    }
+
+    /// Auditor round 2, W2 + security audit round 2, W1: re-encoding one
+    /// wallet-signed binding or revoke (hex case, msgpack array form) mints a
+    /// new `msg_id` but the same `claim_id`; only the first envelope per claim
+    /// is stored and indexed, every copy is a `Duplicate`.
+    #[test]
+    fn reencoded_enc_ops_are_duplicates() {
+        let (r, _d) = router();
+        let key = crate::crypto::generate_keypair();
+        let wallet = crypto::pubkey_to_address(&key.verifying_key()).unwrap();
+        let t = now_ms();
+        let (a, dev, k) = ("a1".repeat(32), "11".repeat(32), kem_bytes(7));
+        let lower = v2(&key, &a, &dev, t, &k);
+        let upper = enc_bind_v2(&key, &a.to_uppercase(), &dev.to_uppercase(), t, (Some(1), Some(hex::encode_upper(&k))), Some((1, k.clone())));
+        // Same payload in the positional (array) msgpack form, same signature.
+        let array_form = |raw: &[u8]| {
+            let mut env = rmp_serde::from_slice::<Envelope>(raw).unwrap();
+            env.payload = match env.msg_type {
+                MessageType::DeviceEncRevoke => rmp_serde::to_vec(&rmp_serde::from_slice::<DeviceEncRevokePayload>(&env.payload).unwrap()).unwrap(),
+                _ => rmp_serde::to_vec(&rmp_serde::from_slice::<DeviceEncBindingPayload>(&env.payload).unwrap()).unwrap(),
+            };
+            env.msg_id = crypto::compute_msg_id("testnet", &key.verifying_key().to_bytes(), &env.payload, env.timestamp);
+            rmp_serde::to_vec_named(&env).unwrap()
+        };
+        let id = |raw: &[u8]| rmp_serde::from_slice::<Envelope>(raw).unwrap().msg_id;
+        let claim = |raw: &[u8]| enc_op_claim_id("testnet", &rmp_serde::from_slice::<Envelope>(raw).unwrap()).unwrap();
+        let revoke = enc_op(&key, &a, "", t + 1, true);
+        for (orig, copy) in [(&lower, upper.clone()), (&lower, array_form(&lower)), (&revoke, array_form(&revoke))] {
+            assert_ne!(id(orig), id(&copy), "a distinct envelope");
+            assert_eq!(claim(orig), claim(&copy), "the same claim");
+        }
+        assert!(matches!(r.process_message(&lower), RouteResult::Accepted { .. }));
+        assert!(matches!(r.process_message(&upper), RouteResult::Duplicate));
+        assert!(matches!(r.process_synced_message(&array_form(&lower)), RouteResult::Duplicate));
+        let row = enc_row(&r, &wallet, &a).unwrap();
+        assert_eq!(row["hist"].as_array().unwrap().len(), 1, "{row}");
+        assert!(matches!(r.process_message(&revoke), RouteResult::Accepted { .. }));
+        assert!(matches!(r.process_synced_message(&array_form(&revoke)), RouteResult::Duplicate));
+        let mut prefix = wallet.as_bytes().to_vec();
+        prefix.push(0xFF);
+        let indexed = r.storage.prefix_iter_cf(schema::cf::IDENTITY_ENVELOPES, &prefix, 100).unwrap();
+        assert_eq!(indexed.len(), 2, "one binding and one revoke indexed");
+        assert!(r.storage.get_message(&id(&upper)).unwrap().is_none(), "a copy is never stored");
+    }
+
+    /// The positional (array) wire form of a v1 binding still decodes, and
+    /// a v1 binding re-encodes byte-identically (no new keys emitted).
+    #[test]
+    fn v1_binding_wire_form_is_unchanged() {
+        let p = DeviceEncBindingPayload { device_id: "11".repeat(32), enc_pub: "aa".repeat(32), kem_alg: None, kem_pub: None };
+        let named = rmp_serde::to_vec_named(&p).unwrap();
+        assert_eq!(named[0], 0x82, "fixmap of exactly 2 entries");
+        let arr = rmp_serde::to_vec(&("11".repeat(32), "aa".repeat(32))).unwrap();
+        let back: DeviceEncBindingPayload = rmp_serde::from_slice(&arr).unwrap();
+        assert!(back.kem_alg.is_none() && back.kem_pub.is_none());
+    }
+
+    /// A stable projection of a directory row for convergence checks.
+    fn enc_projection(r: &MessageRouter, wallet: &str, k: &str) -> Option<serde_json::Value> {
+        enc_row(r, wallet, k).map(|v| {
+            let active = v["revoked"] == serde_json::json!(false);
+            serde_json::json!({
+                "active": active,
+                "explicit_revoke": enc_row_revoked_at(&v),
+                "kem_pub": v.get("kem_pub"),
+                "kem_ts": v.get("kem_ts"),
+                "kem_sig": v.get("kem_wallet_signature"),
+                "winner_sig": if active { v.get("wallet_signature").cloned() } else { None },
+                "claim_version": if active { v.get("claim_version").cloned() } else { None },
+                "hist": v.get("hist"),
+                "kem_seen": v.get("kem_seen"),
+            })
+        })
+    }
+
+    /// D6 property (plan Phase 3A): every permutation of {v1, v2, revoke, a
+    /// newer v2 of another key of the device} converges, and the KEM fields
+    /// survive the supersede and the revoke.
+    #[test]
+    fn kem_merge_converges_in_every_order() {
+        let key = crate::crypto::generate_keypair();
+        let wallet = crypto::pubkey_to_address(&key.verifying_key()).unwrap();
+        let t = now_ms();
+        let (a, b, dev) = ("a1".repeat(32), "b1".repeat(32), "11".repeat(32));
+        let (k1, k2) = (kem_bytes(1), kem_bytes(2));
+        let ops = [
+            enc_op(&key, &a, &dev, t, false),
+            v2(&key, &a, &dev, t + 1, &k1),
+            enc_op(&key, &a, "", t + 4, true),
+            v2(&key, &b, &dev, t + 3, &k2),
+        ];
+        let mut seen: Option<Vec<Option<serde_json::Value>>> = None;
+        enc_ops_in_every_order(&ops, |r, order| {
+            let state = vec![enc_projection(r, &wallet, &a), enc_projection(r, &wallet, &b)];
+            let h1 = crate::messages::enc_keys::kem_hash(&hex::encode(&k1)).unwrap();
+            assert_eq!(crate::messages::enc_keys::kem_retired_at(&r.storage, &wallet, &h1).unwrap(), Some(t + 4), "order {order:?}");
+            assert_eq!(state[1].as_ref().unwrap()["active"], true, "order {order:?}");
+            match &seen {
+                None => seen = Some(state),
+                Some(first) => assert_eq!(first, &state, "order {order:?} diverged"),
+            }
+        });
+    }
+
+    /// D6: a newer v1 binding never clears the KEM key, a newer v2 replaces
+    /// it, and when the classic winner is a v2 binding the KEM fields are
+    /// exactly its own — in every order.
+    #[test]
+    fn v1_never_clears_kem_and_v2_winner_owns_the_kem_fields() {
+        let key = crate::crypto::generate_keypair();
+        let wallet = crypto::pubkey_to_address(&key.verifying_key()).unwrap();
+        let t = now_ms();
+        let (a, dev) = ("a1".repeat(32), "11".repeat(32));
+        let (k1, k2) = (kem_bytes(1), kem_bytes(2));
+        enc_ops_in_every_order(&[v2(&key, &a, &dev, t, &k1), enc_op(&key, &a, &dev, t + 5, false)], |r, order| {
+            let row = enc_row(r, &wallet, &a).unwrap();
+            assert_eq!(row["claim_version"], 1, "order {order:?}: v1 is the classic winner");
+            assert_eq!(row["kem_pub"], serde_json::json!(hex::encode(&k1)), "order {order:?}: v1 keeps the KEM key");
+        });
+        enc_ops_in_every_order(
+            &[v2(&key, &a, &dev, t, &k1), enc_op(&key, &a, &dev, t + 1, false), v2(&key, &a, &dev, t + 2, &k2)],
+            |r, order| {
+                let row = enc_row(r, &wallet, &a).unwrap();
+                assert_eq!(row["claim_version"], 2, "order {order:?}");
+                assert_eq!(row["kem_pub"], serde_json::json!(hex::encode(&k2)), "order {order:?}");
+                assert_eq!(row["kem_wallet_signature"], row["wallet_signature"], "order {order:?}");
+                assert_eq!(row["kem_ts"], serde_json::json!(t + 2), "order {order:?}");
+            },
+        );
+    }
+
+    /// Code audit round 1, finding 2: a KEM key bound to an enc_pub only
+    /// AFTER that enc_pub's revoke is not retired by it, and the directory
+    /// is the same in every arrival order (a revoke-first node refuses the
+    /// late binding, a binding-first node keeps it out of the retired set).
+    #[test]
+    fn late_kem_binding_converges_with_the_revoke() {
+        let key = crate::crypto::generate_keypair();
+        let wallet = crypto::pubkey_to_address(&key.verifying_key()).unwrap();
+        let t = now_ms();
+        let (aa, cc) = ("a1".repeat(32), "c1".repeat(32));
+        let k = kem_bytes(5);
+        let h = crate::messages::enc_keys::kem_hash(&hex::encode(&k)).unwrap();
+        let ops = [
+            v2(&key, &aa, &"11".repeat(32), t + 10, &k),
+            enc_op(&key, &aa, "", t, true),
+            v2(&key, &cc, &"22".repeat(32), t + 20, &k),
+        ];
+        let mut seen: Option<Vec<Option<serde_json::Value>>> = None;
+        enc_ops_in_every_order(&ops, |r, order| {
+            assert_eq!(crate::messages::enc_keys::kem_retired_at(&r.storage, &wallet, &h).unwrap(), None, "order {order:?}");
+            assert_eq!(is_active(r, &wallet, &cc), Some(true), "order {order:?}");
+            let state = vec![enc_projection(r, &wallet, &cc)];
+            match &seen {
+                None => seen = Some(state),
+                Some(first) => assert_eq!(first, &state, "order {order:?} diverged"),
+            }
+        });
+    }
+
+    #[test]
+    fn enc_directory_refusals_are_neutral_for_identity_sync() {
+        for code in [ENC_KEY_REVOKED_CODE, ENC_KEY_REVOCATIONS_FULL_CODE, UNSUPPORTED_KEM_ALG_CODE, KEY_WRAP_PQ_REQUIRED_CODE] {
+            assert!(is_enc_neutral_refusal(&key_envelope_rejection(code, "x")), "{code}");
+        }
+        assert!(!is_enc_neutral_refusal(&key_envelope_rejection("key_epoch_too_far", "x")));
+        assert!(!is_enc_neutral_refusal("signature verification failed"));
+    }
+
+    /// Revoking an enc_pub retires its KEM key (§2.4): a v2 binding signed
+    /// after the revoke may not re-bind it under another enc_pub.
+    #[test]
+    fn revoke_retires_the_kem_key() {
+        let (r, _d) = router();
+        let key = crate::crypto::generate_keypair();
+        let wallet = crypto::pubkey_to_address(&key.verifying_key()).unwrap();
+        let t = now_ms();
+        let (a, b, c, dev) = ("a1".repeat(32), "b1".repeat(32), "c1".repeat(32), "11".repeat(32));
+        let k = kem_bytes(9);
+        assert!(matches!(r.process_message(&v2(&key, &a, &dev, t, &k)), RouteResult::Accepted { .. }));
+        assert!(matches!(r.process_message(&enc_op(&key, &a, "", t + 1, true)), RouteResult::Accepted { .. }));
+        let h = crate::messages::enc_keys::kem_hash(&hex::encode(&k)).unwrap();
+        assert_eq!(crate::messages::enc_keys::kem_retired_at(&r.storage, &wallet, &h).unwrap(), Some(t + 1));
+        match r.process_message(&v2(&key, &b, &dev, t + 2, &k)) {
+            RouteResult::Rejected(m) => assert_eq!(parse_key_envelope_rejection(&m).map(|(c, _)| c), Some(ENC_KEY_REVOKED_CODE)),
+            other => panic!("expected enc_key_revoked, got {other:?}"),
+        }
+        assert!(matches!(r.process_message(&v2(&key, &c, &dev, t + 3, &kem_bytes(10))), RouteResult::Accepted { .. }));
+    }
+
+    /// Identity-sync revision gating (§8.4.2): a revision-0 requester is
+    /// never served a v2 binding, pages forward under the 4× scan cap, and
+    /// still receives every v1 envelope; a revision-1 requester gets all.
+    #[test]
+    fn identity_sync_withholds_v2_bindings_from_old_requesters() {
+        use crate::network::identity_sync::{self as isync, IdentitySyncRequest};
+        let (r, _d) = router();
+        let key = crate::crypto::generate_keypair();
+        let wallet = crypto::pubkey_to_address(&key.verifying_key()).unwrap();
+        let t = now_ms();
+        // 9 v2 bindings (distinct devices) then 1 v1 binding, all one segment.
+        for i in 0..9u8 {
+            let op = v2(&key, &format!("{:02x}", 0x10 + i).repeat(32), &format!("{:02x}", 0x40 + i).repeat(32), t + i as u64, &kem_bytes(i + 1));
+            assert!(matches!(r.process_synced_message(&op), RouteResult::Accepted { .. }));
+        }
+        let v1 = enc_op(&key, &"ee".repeat(32), &"ef".repeat(32), t + 20, false);
+        assert!(matches!(r.process_synced_message(&v1), RouteResult::Accepted { .. }));
+        let walk = |revision: u8| {
+            let (mut cursor, mut served, mut pages) = (None, Vec::new(), 0);
+            loop {
+                let req = IdentitySyncRequest { wallet: wallet.clone(), scopes: isync::SCOPE_ENC_KEYS, cursor, overlap_digest: vec![], round: 0, revision };
+                let resp = isync::build_response(&r.storage, &req, 2);
+                pages += 1;
+                served.extend(resp.envelopes);
+                if !resp.has_more || pages > 20 {
+                    break;
+                }
+                cursor = resp.next_cursor;
+            }
+            (served, pages)
+        };
+        let (old, old_pages) = walk(0);
+        assert_eq!(old, vec![v1.clone()], "only the v1 binding reaches an old requester");
+        assert!(old_pages >= 2, "scan cap 8 rows per page: {old_pages} pages");
+        let (new, _) = walk(1);
+        assert_eq!(new.len(), 10);
+    }
+
     #[test]
     fn device_enc_binding_same_network_claim_accepted() {
         // Sanity baseline: msg_id and claim built for the SAME network as the
         // receiving router must be accepted.
         let (r, _d) = router(); // "testnet"
-        let key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+        let key = crate::crypto::generate_keypair();
         let bytes = mismatched_network_enc_binding_envelope(&key, "testnet", "testnet", now_ms());
         assert!(matches!(r.process_message(&bytes), RouteResult::Accepted { .. }));
     }
@@ -7117,7 +7997,7 @@ mod enc_supersede_tests {
         // wallet signature covering it) is independently network-bound, so
         // the signature check must fail even though msg_id matches.
         let (r, _d) = mainnet_router();
-        let key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+        let key = crate::crypto::generate_keypair();
         // msg_id recomputed for "mainnet" (what verify_msg_id expects here),
         // but the claim — and therefore wallet_sig — was built for "testnet".
         let bytes = mismatched_network_enc_binding_envelope(&key, "mainnet", "testnet", now_ms());
@@ -7153,6 +8033,8 @@ mod enc_supersede_tests {
             wrapped: vec![0u8; 48],
             key_commitment: None,
             key_ts: None,
+            wrap_alg: None,
+            kem_ct: None,
         };
         Envelope {
             version: 1,
@@ -7164,6 +8046,8 @@ mod enc_supersede_tests {
             payload: rmp_serde::to_vec_named(&payload).unwrap(),
             signature: vec![0u8; 64],
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         }
     }
 
@@ -7302,6 +8186,8 @@ mod cross_node_ban_kick_tests {
             payload: payload_bytes,
             signature: signature.to_bytes().to_vec(),
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         rmp_serde::to_vec_named(&envelope).unwrap()
     }
@@ -7485,8 +8371,36 @@ mod channel_delete_before_create_tests {
             payload: payload_bytes,
             signature: signature.to_bytes().to_vec(),
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         rmp_serde::to_vec_named(&envelope).unwrap()
+    }
+
+    /// An embedded invite with an unknown `sig_alg` (protocol §4.1.7) is a
+    /// coded, neutral refusal, and the outer join's `wrap_rejection` keeps
+    /// it intact (code audit 3C W2).
+    #[test]
+    fn embedded_unknown_sig_alg_stays_a_coded_refusal() {
+        let (r, _d) = router();
+        let sk = crate::crypto::generate_keypair();
+        let author = crypto::pubkey_to_address(&sk.verifying_key()).unwrap();
+        let raw = signed_invite_envelope(&sk, &author, 1_000_000, "klv1target", now_ms());
+        let mut env: Envelope = rmp_serde::from_slice(&raw).unwrap();
+        env.sig_alg = Some(4);
+        let raw = rmp_serde::to_vec_named(&env).unwrap();
+        let err = r
+            .verify_embedded_envelope(&raw, MessageType::ChannelInvite, validation::MAX_JOIN_INVITE_BYTES)
+            .unwrap_err();
+        let wrapped = wrap_rejection("unauthorized", err);
+        assert_eq!(parse_key_envelope_rejection(&wrapped).map(|(c, _)| c), Some(UNSUPPORTED_SIG_ALG_CODE));
+        assert!(is_neutral_sync_refusal(&wrapped));
+        // Any other embedded failure keeps its plain, prefixed form.
+        assert_eq!(wrap_rejection("unauthorized", "x".into()), "unauthorized: x");
+        // Other coded reasons keep their prefix (only `unsupported_sig_alg`
+        // passes through).
+        let other = key_envelope_rejection(UNSUPPORTED_WRAP_ALG_CODE, "d");
+        assert_eq!(wrap_rejection("unauthorized", other.clone()), format!("unauthorized: {other}"));
     }
 
     fn signed_invite_envelope(
@@ -7526,6 +8440,8 @@ mod channel_delete_before_create_tests {
             payload: payload_bytes,
             signature: signature.to_bytes().to_vec(),
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         rmp_serde::to_vec_named(&envelope).unwrap()
     }
@@ -7597,6 +8513,8 @@ mod channel_delete_before_create_tests {
             payload: payload_bytes,
             signature: signature.to_bytes().to_vec(),
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         (rmp_serde::to_vec_named(&envelope).unwrap(), channel_id)
     }
@@ -7885,6 +8803,8 @@ mod channel_delete_before_create_tests {
             payload: payload_bytes,
             signature: signature.to_bytes().to_vec(),
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         let raw = rmp_serde::to_vec_named(&envelope).unwrap();
 
@@ -7953,6 +8873,8 @@ mod channel_delete_before_create_tests {
             payload: payload_bytes,
             signature: signature.to_bytes().to_vec(),
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         let raw = rmp_serde::to_vec_named(&envelope).unwrap();
         match r.process_message(&raw) {
@@ -8006,6 +8928,8 @@ mod channel_delete_before_create_tests {
             payload: payload_bytes,
             signature: signature.to_bytes().to_vec(),
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         let raw = rmp_serde::to_vec_named(&envelope).unwrap();
         match r.process_synced_message(&raw) {
@@ -8062,6 +8986,8 @@ mod channel_delete_before_create_tests {
             payload: payload_bytes,
             signature: signature.to_bytes().to_vec(),
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         let raw = rmp_serde::to_vec_named(&envelope).unwrap();
         assert!(matches!(r.process_synced_message(&raw), RouteResult::Accepted { .. }));
@@ -8124,6 +9050,8 @@ mod channel_delete_before_create_tests {
             payload: payload_bytes,
             signature: signature.to_bytes().to_vec(),
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         let raw = rmp_serde::to_vec_named(&envelope).unwrap();
 
@@ -8205,6 +9133,8 @@ mod channel_delete_before_create_tests {
             payload: payload_bytes,
             signature: signature.to_bytes().to_vec(),
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         rmp_serde::to_vec_named(&envelope).unwrap()
     }
@@ -8346,6 +9276,8 @@ mod channel_delete_before_create_tests {
             payload: payload_bytes,
             signature: signature.to_bytes().to_vec(),
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         let raw = rmp_serde::to_vec_named(&envelope).unwrap();
         let result = r.process_message(&raw);
@@ -8432,6 +9364,8 @@ mod channel_delete_before_create_tests {
             payload: payload_bytes,
             signature: signature.to_bytes().to_vec(),
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         let raw = rmp_serde::to_vec_named(&envelope).unwrap();
         match r.process_message(&raw) {
@@ -8539,6 +9473,8 @@ mod channel_create_encryption_merge_tests {
             payload: payload_bytes,
             signature: signature.to_bytes().to_vec(),
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         rmp_serde::to_vec_named(&envelope).unwrap()
     }
@@ -8666,6 +9602,8 @@ mod dm_reaction_tests {
             payload: rmp_serde::to_vec_named(&payload).unwrap(),
             signature: vec![],
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         r.storage
             .put_cf(schema::cf::MESSAGES, &msg_id, &rmp_serde::to_vec_named(&envelope).unwrap())
@@ -8726,6 +9664,8 @@ mod dm_reaction_tests {
             payload: payload_bytes,
             signature: signature.to_bytes().to_vec(),
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         rmp_serde::to_vec_named(&envelope).unwrap()
     }
@@ -8851,6 +9791,8 @@ mod dm_reaction_tests {
             payload: rmp_serde::to_vec_named(&chat_payload).unwrap(),
             signature: vec![],
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         r.storage
             .put_cf(
@@ -8951,6 +9893,8 @@ mod channel_mute_unmute_tests {
             payload: payload_bytes,
             signature: signature.to_bytes().to_vec(),
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         rmp_serde::to_vec_named(&envelope).unwrap()
     }
@@ -8989,6 +9933,8 @@ mod channel_mute_unmute_tests {
             payload: payload_bytes,
             signature: signature.to_bytes().to_vec(),
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         rmp_serde::to_vec_named(&envelope).unwrap()
     }
@@ -9172,6 +10118,8 @@ mod edit_delete_index_tests {
             payload: rmp_serde::to_vec_named(&payload).unwrap(),
             signature: vec![],
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         r.storage
             .put_cf(schema::cf::MESSAGES, &msg_id, &rmp_serde::to_vec_named(&envelope).unwrap())
@@ -9208,6 +10156,8 @@ mod edit_delete_index_tests {
             payload: rmp_serde::to_vec_named(&payload).unwrap(),
             signature: vec![],
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         r.storage
             .put_cf(schema::cf::MESSAGES, &msg_id, &rmp_serde::to_vec_named(&envelope).unwrap())
@@ -9234,6 +10184,8 @@ mod edit_delete_index_tests {
             payload: rmp_serde::to_vec_named(&payload).unwrap(),
             signature: vec![],
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         r.storage
             .put_cf(schema::cf::MESSAGES, &msg_id, &rmp_serde::to_vec_named(&envelope).unwrap())
@@ -9298,6 +10250,8 @@ mod edit_delete_index_tests {
             payload: payload_bytes,
             signature: signature.to_bytes().to_vec(),
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         rmp_serde::to_vec_named(&envelope).unwrap()
     }
@@ -9550,6 +10504,8 @@ mod chat_edit_encrypted_shape_authorization_tests {
             payload: rmp_serde::to_vec_named(&payload).unwrap(),
             signature: vec![],
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         r.storage
             .put_cf(schema::cf::MESSAGES, &msg_id, &rmp_serde::to_vec_named(&envelope).unwrap())
@@ -9605,6 +10561,8 @@ mod chat_edit_encrypted_shape_authorization_tests {
             payload: payload_bytes,
             signature: signature.to_bytes().to_vec(),
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         rmp_serde::to_vec_named(&envelope).unwrap()
     }
@@ -9876,6 +10834,8 @@ mod chat_edit_encrypted_shape_authorization_tests {
             payload: rmp_serde::to_vec_named(&payload).unwrap(),
             signature: vec![],
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         r.storage
             .put_cf(schema::cf::MESSAGES, &original_id, &rmp_serde::to_vec_named(&orig_env).unwrap())
@@ -9913,6 +10873,8 @@ mod chat_edit_encrypted_shape_authorization_tests {
             payload: edit_payload_bytes,
             signature: signature.to_bytes().to_vec(),
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         let edit_raw = rmp_serde::to_vec_named(&edit_env).unwrap();
         // Accepted (or rejected for some OTHER, unrelated DM-specific reason
@@ -9988,6 +10950,8 @@ mod edit_delete_type_correspondence_tests {
             payload,
             signature: vec![],
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         r.storage
             .put_cf(schema::cf::MESSAGES, &msg_id, &rmp_serde::to_vec_named(&envelope).unwrap())
@@ -10047,6 +11011,8 @@ mod edit_delete_type_correspondence_tests {
             payload: payload_bytes,
             signature: signature.to_bytes().to_vec(),
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         rmp_serde::to_vec_named(&envelope).unwrap()
     }
@@ -10269,6 +11235,8 @@ mod deletion_request_authorization_tests {
             payload: rmp_serde::to_vec_named(&payload).unwrap(),
             signature: vec![],
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         r.storage
             .put_cf(schema::cf::MESSAGES, &msg_id, &rmp_serde::to_vec_named(&envelope).unwrap())
@@ -10302,6 +11270,8 @@ mod deletion_request_authorization_tests {
             payload: payload_bytes,
             signature: signature.to_bytes().to_vec(),
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         rmp_serde::to_vec_named(&envelope).unwrap()
     }
@@ -10398,6 +11368,8 @@ mod deletion_request_authorization_tests {
             payload: payload_bytes,
             signature: signature.to_bytes().to_vec(),
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         (rmp_serde::to_vec_named(&envelope).unwrap(), msg_id)
     }
@@ -10560,6 +11532,8 @@ mod deletion_request_authorization_tests {
             payload: vec![0x80],
             signature: vec![0; 64],
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         r.storage.put_cf(schema::cf::MESSAGES, &msg_id, &rmp_serde::to_vec_named(&env).unwrap()).unwrap();
         r.storage
@@ -10592,7 +11566,7 @@ mod deletion_request_authorization_tests {
             assert!(matches!(r.process_message(&del), RouteResult::Accepted { .. }));
             assert!(!r.storage.is_gdpr_erased(&target), "no verified record for an identity type");
         }
-        let req = IdentitySyncRequest { wallet: wallet.clone(), scopes: isync::SCOPE_ALL, cursor: None, overlap_digest: vec![], round: 0 };
+        let req = IdentitySyncRequest { wallet: wallet.clone(), scopes: isync::SCOPE_ALL, cursor: None, overlap_digest: vec![], round: 0, revision: 1 };
         let served: Vec<[u8; 32]> = isync::build_response(&r.storage, &req, 200)
             .envelopes
             .iter()
@@ -10794,6 +11768,8 @@ mod deletion_request_authorization_tests {
             payload: pb,
             signature: sig.to_bytes().to_vec(),
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         })
         .unwrap();
         let del = signed_single_message_deletion(&wallet_sk, &wallet, mid, ts + 1);
@@ -10918,6 +11894,8 @@ mod dm_recipient_cap_tests {
             payload: payload_bytes,
             signature: signature.to_bytes().to_vec(),
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         rmp_serde::to_vec_named(&envelope).unwrap()
     }
@@ -11097,6 +12075,8 @@ mod rate_limit_counter_tests {
             payload: payload_bytes,
             signature: signature.to_bytes().to_vec(),
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         rmp_serde::to_vec_named(&envelope).unwrap()
     }
@@ -11347,6 +12327,8 @@ mod hot_topics_ingest_tests {
             payload: rmp_serde::to_vec_named(&payload).unwrap(),
             signature: vec![],
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         }
     }
 
@@ -11479,6 +12461,8 @@ mod bot_broadcast_signal_tests {
             payload: payload_bytes,
             signature: signature.to_bytes().to_vec(),
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         rmp_serde::to_vec_named(&envelope).unwrap()
     }
@@ -11686,6 +12670,8 @@ mod route_result_author_tests {
             payload: payload_bytes,
             signature: signature.to_bytes().to_vec(),
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         rmp_serde::to_vec_named(&envelope).unwrap()
     }
@@ -11839,6 +12825,8 @@ mod private_join_gate_tests {
             payload,
             signature: sig.to_bytes().to_vec(),
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         rmp_serde::to_vec_named(&env).unwrap()
     }
@@ -13015,6 +14003,8 @@ mod private_join_gate_tests {
             wrapped: vec![0u8; 48],
             key_commitment: None,
             key_ts: None,
+            wrap_alg: None,
+            kem_ct: None,
         };
         let env = |p: ChannelKeyEnvelopePayload| {
             let raw = sign(&c, MessageType::ChannelKeyEnvelope, rmp_serde::to_vec_named(&p).unwrap(), now());
@@ -13263,6 +14253,20 @@ mod key_envelope_rate_limit_tests {
         assert_eq!(RateCategory::from_msg_type(MessageType::ChannelKeyEnvelope), RateCategory::KeyEnvelope);
     }
 
+    /// Vault v2 (0x3A, l2-node 0.156.0) has its own 10/min category: a full
+    /// v2 budget leaves the v1 vault's untouched.
+    #[test]
+    fn vault_v2_has_its_own_rate_category() {
+        let (r, _d) = test_router();
+        assert_eq!(RateCategory::from_msg_type(MessageType::KeyVaultSyncV2), RateCategory::KeyVaultV2);
+        let t0 = 1_000_000;
+        for _ in 0..10 {
+            assert_eq!(r.rate_limit_check("klv1a", RateCategory::KeyVaultV2, false, t0), None);
+        }
+        assert!(r.rate_limit_check("klv1a", RateCategory::KeyVaultV2, false, t0).is_some());
+        assert_eq!(r.rate_limit_check("klv1a", RateCategory::KeyVault, false, t0), None);
+    }
+
     fn test_router() -> (MessageRouter, TempDir) {
         let dir = TempDir::new().unwrap();
         let storage = Storage::open(dir.path()).unwrap();
@@ -13358,6 +14362,8 @@ mod key_envelope_rate_limit_tests {
             payload: vec![],
             signature: vec![0; 64],
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         assert!(r.gossip_key_envelope_allowed(&env, "klv1known", now), "known key admitted at the cap");
         assert!(!r.gossip_key_envelope_allowed(&env, "klv1new", now), "new key refused at the cap");
@@ -13396,6 +14402,8 @@ mod key_envelope_rate_limit_tests {
             payload: vec![],
             signature: vec![0; 64],
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         fill(&r, now);
         assert!(r.gossip_key_envelope_allowed(&env, "klv1new1", now), "forced prune made room");
@@ -13437,6 +14445,8 @@ mod key_envelope_rate_limit_tests {
                 wrapped: vec![1; 48],
                 key_commitment: Some([1; 32]),
                 key_ts: Some(1),
+                wrap_alg: None,
+                kem_ct: None,
             };
             Envelope {
                 version: 1,
@@ -13448,6 +14458,8 @@ mod key_envelope_rate_limit_tests {
                 payload: rmp_serde::to_vec_named(&p).unwrap(),
                 signature: vec![0; 64],
                 relay_path: vec![],
+                sig_alg: None,
+                signer_pk: None,
             }
         };
         let t0 = 1_000_000u64;
@@ -13529,6 +14541,8 @@ mod synced_delegation_future_ts_tests {
             payload,
             signature: signing::sign_klever_message(wallet, claim.as_bytes()).to_bytes().to_vec(),
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         let dev_addr = crypto::device_pubkey_to_address(&device.verifying_key()).unwrap();
         (rmp_serde::to_vec_named(&e).unwrap(), dev_addr)
@@ -13611,6 +14625,8 @@ mod synced_delegation_future_ts_tests {
             payload,
             signature: signature.to_bytes().to_vec(),
             relay_path: vec![],
+            sig_alg: None,
+            signer_pk: None,
         };
         match r.process_synced_message(&rmp_serde::to_vec_named(&e).unwrap()) {
             RouteResult::Rejected(reason) => assert!(reason.contains("future"), "{reason}"),
