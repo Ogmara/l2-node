@@ -5,6 +5,28 @@ All notable changes to the Ogmara L2 node will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.156.1] - 2026-12-08
+
+### Security
+
+- **serde_json 1.0.149 → 1.0.157** (runtime; RUSTSEC-2026-0650 and
+  RUSTSEC-2026-0649, published 2026-12-06). 0650: parsing a
+  `serde_json::Value` from untrusted input could overflow the stack through
+  the `$serde_json::private::RawValue` token, bypassing the nesting limit —
+  the `raw_value` feature is enabled in this build (axum), and the node
+  parses `Value`s from data it receives, so a crafted input could crash the
+  process (denial of service). 0649: `RawValue` deserialized from a `Map`
+  skipped validation. `Cargo.toml` now requires `>= 1.0.157`.
+
+### Added
+
+- `tests/fixtures/pq/vectors.json`: the post-quantum known-answer vectors
+  (protocol §8.1.7) shared with sdk-js 0.74.0 and sdk-rust 0.18.0, and a test
+  that asserts the node-relevant sections — the binding v2 claim, claim id and
+  wallet signature, the Step 4b2 verdicts of `wrap_v2_negative.node`, and the
+  algorithm-0 envelope identity (map and array form re-encode byte for byte; a
+  trailing element is refused as `unsupported_sig_alg`).
+
 ## [0.156.0] - 2026-12-05
 
 Post-quantum hardening, node side (plan Phase 3; protocol §2.4, §2.5.1,

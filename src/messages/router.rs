@@ -7082,6 +7082,10 @@ impl MessageRouter {
 }
 
 #[cfg(test)]
+#[path = "pq_vectors_tests.rs"]
+mod pq_vectors_tests;
+
+#[cfg(test)]
 mod enc_supersede_tests {
     use super::*;
     use tempfile::TempDir;
