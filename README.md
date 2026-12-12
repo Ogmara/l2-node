@@ -70,10 +70,27 @@ The L2 node connects to a local [IPFS (Kubo)](https://docs.ipfs.tech/install/) n
 wget https://dist.ipfs.tech/kubo/v0.40.1/kubo_v0.40.1_linux-amd64.tar.gz
 tar xzf kubo_v0.40.1_linux-amd64.tar.gz
 sudo mv kubo/ipfs /usr/local/bin/
-ipfs init && ipfs daemon &
+ipfs init --profile=server
+ipfs config Routing.Type autoclient
+ipfs config --json Swarm.RelayService.Enabled false
+ipfs config --json Swarm.ConnMgr.LowWater 50
+ipfs config --json Swarm.ConnMgr.HighWater 200
+ipfs config Provide.Strategy pinned
+ipfs config Addresses.Gateway /ip4/127.0.0.1/tcp/8080
+ipfs daemon &
 ```
 
 The node config expects IPFS at `http://127.0.0.1:5001` (default Kubo API port).
+
+**Don't skip the `ipfs config` lines on a VPS.** With Kubo's defaults, a node
+on a public IP turns itself into a DHT server and a relay for the whole IPFS
+network — about 60 GB of traffic per day in each direction and constant disk
+writes, even while the Ogmara node is stopped. `autoclient` keeps finding and
+announcing content but stops serving other peers' lookups. The Docker Compose
+setup applies the same settings automatically from `ipfs-init/`. To fix an
+existing node, run the `ipfs config` lines (plus `ipfs config profile apply
+server`) and restart Kubo; for a Kubo container, prefix each with
+`docker exec <container>`.
 
 ### Firewall
 

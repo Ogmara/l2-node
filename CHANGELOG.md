@@ -5,6 +5,24 @@ All notable changes to the Ogmara L2 node will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.156.2] - 2026-12-12
+
+### Fixed
+
+- **Kubo no longer runs as a public DHT server and relay** (deployment
+  config, no code change). With Kubo's defaults, an IPFS node on a public IP
+  switches itself into DHT server mode and relays traffic for other peers.
+  On the mainnet VPS that came to ~630 GB in / ~640 GB out over 10 days
+  (~6 Mbit/s each way, 1 269 peers, 1.65 TB written to disk) while the L2
+  node was stopped — ~75 % of it DHT traffic for strangers. The L2 node only
+  uses Kubo through the local API, so none of that served Ogmara.
+  `docker-compose.yml` now mounts `ipfs-init/001-ogmara-tuning.sh` into
+  `/container-init.d`; the Kubo image runs it on every start, so existing
+  repos are fixed too: `server` profile, `Routing.Type autoclient`, relay
+  service off, connection manager 50/200, `Provide.Strategy pinned`. The
+  README's bare-metal IPFS steps set the same values and bind the gateway to
+  localhost (the node does not use it).
+
 ## [0.156.1] - 2026-12-08
 
 ### Security

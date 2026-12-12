@@ -16,13 +16,15 @@ services:
     restart: unless-stopped
     volumes:
       - ipfs-data:/data/ipfs
+      # Runs on every start: DHT client only, no relay, small peer table.
+      # Without it a public-IP Kubo becomes a DHT server (~60 GB/day each way).
+      - ./ipfs-init:/container-init.d:ro
     ports:
       - "4001:4001/tcp"      # IPFS swarm (TCP)
       - "4001:4001/udp"      # IPFS swarm (QUIC)
       # API (5001) and gateway (8080) are internal only
     environment:
       - IPFS_PROFILE=server
-    # Restrict API to internal access only
     command: ["daemon", "--migrate=true"]
 
   node:
