@@ -378,7 +378,7 @@ pub(crate) const MAX_ENC_KEYS_PER_WALLET: usize = 10;
 /// epochs). Bounds the `channel_keys` CF against a flood of envelopes addressed to
 /// fabricated device ids (spec 8.1.1). Generous: covers many devices × retained
 /// history epochs for a DM or channel.
-const MAX_CHANNEL_KEY_ENVELOPES_PER_SCOPE: usize = 4096;
+pub(crate) const MAX_CHANNEL_KEY_ENVELOPES_PER_SCOPE: usize = 4096;
 
 
 /// Where an envelope entered this node — selects which per-node budgets
@@ -859,9 +859,10 @@ fn insert_hybrid_wrap_fields(rec: &mut serde_json::Value, p: &ChannelKeyEnvelope
 /// hybrid-only from launch.
 pub const PQ_KEM_ACTIVATION_MS_MAINNET: u64 = 0;
 /// `PQ_KEM_ACTIVATION_MS` on testnet (and any non-mainnet network):
-/// `u64::MAX` = not set yet. Plan Phase 7 sets the instant when the testnet
-/// fleet and the clients are ready, compiled into that node release.
-pub const PQ_KEM_ACTIVATION_MS_TESTNET: u64 = u64::MAX;
+/// 1 799 366 400 000 = 2027-01-08T00:00:00Z (l2-node 0.157.0, plan Phase 7;
+/// the same value as sdk-js 0.75.0 / sdk-rust 0.19.0). Before 0.157.0 it was
+/// `u64::MAX` (not set).
+pub const PQ_KEM_ACTIVATION_MS_TESTNET: u64 = 1_799_366_400_000;
 
 /// The compiled `PQ_KEM_ACTIVATION_MS` of `network`. Not an operator
 /// setting: every node and client of a network must use the same value.
@@ -1998,8 +1999,18 @@ impl MessageRouter {
     /// The effective `PQ_KEM_ACTIVATION_MS` (a test may override it).
     pub(crate) fn pq_activation_ms(&self) -> u64 {
         #[cfg(test)]
-        if let Some(v) = *self.pq_activation_override.lock().unwrap_or_else(|p| p.into_inner()) {
-            return v;
+        {
+            if let Some(v) = *self.pq_activation_override.lock().unwrap_or_else(|p| p.into_inner()) {
+                return v;
+            }
+            // Tests build classic wraps at the REAL clock on a "testnet"
+            // router: keep the network unset there unless a test opts in
+            // (`set_pq_activation_ms`), so they do not start failing at the
+            // testnet activation instant. The compiled value itself is
+            // checked by `pq_testnet_activation_is_2027_01_08`.
+            if self.network != "mainnet" {
+                return u64::MAX;
+            }
         }
         pq_kem_activation_ms(&self.network)
     }
@@ -14636,5 +14647,18 @@ mod synced_delegation_future_ts_tests {
             RouteResult::Rejected(reason) => assert!(reason.contains("future"), "{reason}"),
             other => panic!("expected Rejected, got {:?}", other),
         }
+    }
+}
+
+#[cfg(test)]
+mod pq_activation_constant_tests {
+    use super::*;
+
+    #[test]
+    fn pq_testnet_activation_is_2027_01_08() {
+        // 2027-01-08T00:00:00Z — must equal sdk-js / sdk-rust PQ_KEM_ACTIVATION_MS.testnet.
+        assert_eq!(PQ_KEM_ACTIVATION_MS_TESTNET, 1_799_366_400_000);
+        assert_eq!(pq_kem_activation_ms("testnet"), 1_799_366_400_000);
+        assert_eq!(pq_kem_activation_ms("mainnet"), 0);
     }
 }

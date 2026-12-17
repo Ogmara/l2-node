@@ -5,6 +5,36 @@ All notable changes to the Ogmara L2 node will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.157.0] - 2026-12-16
+
+### Changed
+
+- **Testnet post-quantum activation set: `PQ_KEM_ACTIVATION_MS_TESTNET` =
+  1 799 366 400 000 (2027-01-08T00:00:00Z)** (protocol §8.1.6, plan Phase 7;
+  the same value as sdk-js 0.75.0 / sdk-rust 0.19.0). From that instant a
+  testnet node refuses classic key wraps (`key_wrap_pq_required`) exactly as
+  mainnet always has, and `/health` reports `pq_kem_activation_ms` on testnet.
+  **Every testnet node must run 0.157.0+ before the activation; clients check
+  the value and refuse to wrap keys on a node reporting another one.**
+
+### Added
+
+- **`GET /api/v1/keys/{key_scope}/max-epoch`** (`/health` feature
+  `key_max_epoch_v1`; spec 03, protocol §8.2.3): the highest epoch of an
+  author's key (default: the caller's own) wrapped to ANY of the caller's
+  devices in a scope, including revoked or no longer listed ones. Clients pick a
+  fresh DM epoch above it, so a re-key never lands on an epoch one of the user's
+  own devices already used — before, a device missing from the directory could
+  cause exactly that, and the other side then silently failed to decrypt.
+  Authenticated; reads only the caller's own rows and only their keys (no
+  wrapped blobs), at most the 4096-row scope cap.
+
+### Fixed
+
+- Router tests on a non-mainnet network keep "unset" unless a test opts in, so
+  they do not start failing at the activation instant; a new test pins the
+  compiled testnet value.
+
 ## [0.156.2] - 2026-12-12
 
 ### Fixed

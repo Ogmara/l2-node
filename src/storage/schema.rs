@@ -1774,6 +1774,21 @@ pub fn encode_channel_key_device_prefix(
     key
 }
 
+/// Prefix selecting every `channel_keys` entry of one `(scope, target, author)`
+/// — all devices, all epochs. The trailing 0xFF ends the (ASCII) author, so
+/// `klv1ab` never matches `klv1abc`.
+pub fn encode_channel_key_author_prefix(key_scope: &[u8; 32], target: &str, author: &str) -> Vec<u8> {
+    let t = target.as_bytes();
+    let a = author.as_bytes();
+    let mut key = Vec::with_capacity(32 + t.len() + 1 + a.len() + 1);
+    key.extend_from_slice(key_scope);
+    key.extend_from_slice(t);
+    key.push(0xFF);
+    key.extend_from_slice(a);
+    key.push(0xFF);
+    key
+}
+
 /// Prefix selecting every `channel_keys` entry for a scope (all targets/devices/
 /// epochs) — used to enforce the per-scope envelope cap.
 pub fn encode_channel_key_scope_prefix(key_scope: &[u8; 32]) -> Vec<u8> {

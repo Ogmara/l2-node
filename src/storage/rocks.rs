@@ -6891,6 +6891,46 @@ impl Storage {
         Ok(None)
     }
 
+    /// Highest epoch of `author`'s key wrapped to ANY device of `target` in a
+    /// scope (`None` = no such row). Counts every device that ever received a
+    /// wrap, including revoked or no longer listed ones, so a client choosing a
+    /// fresh epoch never lands on one an own device already used (protocol
+    /// §8.2.3). Walks keys only (never values) and at most `limit` rows — the
+    /// per-scope row cap bounds a scope anyway.
+    pub fn max_channel_key_epoch_for(
+        &self,
+        key_scope: &[u8; 32],
+        target: &str,
+        author: &str,
+        limit: usize,
+    ) -> Result<Option<u64>> {
+        use super::schema;
+        let prefix = schema::encode_channel_key_author_prefix(key_scope, target, author);
+        let cf = self
+            .db
+            .cf_handle(cf::CHANNEL_KEYS)
+            .with_context(|| format!("column family '{}' not found", cf::CHANNEL_KEYS))?;
+        let mut iter = self.db.raw_iterator_cf(&cf);
+        iter.seek(&prefix);
+        let mut best: Option<u64> = None;
+        let mut seen = 0usize;
+        while iter.valid() && seen < limit {
+            match iter.key() {
+                // device_id (64 hex) + epoch_be8 follow the prefix.
+                Some(key) if key.starts_with(&prefix) && key.len() >= prefix.len() + 8 => {
+                    let epoch = u64::from_be_bytes(key[key.len() - 8..].try_into().unwrap_or([0; 8]));
+                    best = Some(best.map_or(epoch, |b| b.max(epoch)));
+                }
+                Some(key) if key.starts_with(&prefix) => {}
+                _ => break,
+            }
+            seen += 1;
+            iter.next();
+        }
+        iter.status()?;
+        Ok(best)
+    }
+
     /// Get the wrapped key envelope for an exact `(scope, target, author, device, epoch)`.
     pub fn get_channel_key_envelope(
         &self,
@@ -7073,6 +7113,31 @@ mod channel_key_tests {
             .get_channel_key_envelope_latest(&scope, target, author, &other)
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn max_channel_key_epoch_spans_devices_and_isolates_author_and_target() {
+        let (s, _d) = db();
+        let scope = [9u8; 32];
+        let me = "klv1me";
+        let cap = 64;
+        let (d1, d2) = ("ab".repeat(32), "cd".repeat(32));
+        assert_eq!(s.max_channel_key_epoch_for(&scope, me, me, 100).unwrap(), None);
+        // My key at epoch 3 on device 1, epoch 7 on device 2 (e.g. a device the
+        // directory no longer lists): the max spans every device.
+        s.put_channel_key_envelope_fww(&scope, me, me, &d1, 3, b"a", cap).unwrap();
+        s.put_channel_key_envelope_fww(&scope, me, me, &d2, 7, b"b", cap).unwrap();
+        s.put_channel_key_envelope_fww(&scope, me, me, &d1, 5, b"c", cap).unwrap();
+        // Rows of another author, another target, a longer author sharing my
+        // prefix, and another scope do not count.
+        s.put_channel_key_envelope_fww(&scope, me, "klv1peer", &d1, 40, b"x", cap).unwrap();
+        s.put_channel_key_envelope_fww(&scope, "klv1peer", me, &d1, 41, b"x", cap).unwrap();
+        s.put_channel_key_envelope_fww(&scope, me, "klv1mex", &d1, 42, b"x", cap).unwrap();
+        s.put_channel_key_envelope_fww(&[8u8; 32], me, me, &d1, 43, b"x", cap).unwrap();
+        assert_eq!(s.max_channel_key_epoch_for(&scope, me, me, 100).unwrap(), Some(7));
+        assert_eq!(s.max_channel_key_epoch_for(&scope, me, "klv1peer", 100).unwrap(), Some(40));
+        // The row limit bounds the walk (keys sort d1… before d2…).
+        assert_eq!(s.max_channel_key_epoch_for(&scope, me, me, 2).unwrap(), Some(5));
     }
 
     #[test]

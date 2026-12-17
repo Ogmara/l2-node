@@ -917,7 +917,7 @@ pub struct OkResponse {
 // `pq_kem_v1` includes dm-sync revision 2, which withholds hybrid DM wraps
 // and 0x3A from revision-1 (0.153–0.155) peers that would count them as
 // Invalid; `key_vault_v2` = 0x3A + `GET /api/v1/key-vault-v2` (l2-node 0.156.0).
-pub const NODE_FEATURES: &[&str] = &["key_commitment_v1", "pq_kem_v1", "key_vault_v2"];
+pub const NODE_FEATURES: &[&str] = &["key_commitment_v1", "pq_kem_v1", "key_vault_v2", "key_max_epoch_v1"];
 
 /// GET /api/v1/health
 pub async fn health(Extension(state): Extension<Arc<AppState>>) -> Json<HealthResponse> {
@@ -9669,6 +9669,56 @@ pub async fn get_key_envelope(
         .into_response(),
         Err(e) => {
             tracing::error!(error = %e, "Failed to fetch key envelope");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+    }
+}
+
+/// Query for `GET /api/v1/keys/{key_scope}/max-epoch`.
+#[derive(Debug, Deserialize)]
+pub struct KeyMaxEpochParams {
+    /// The key's author; absent or empty = the caller's own wallet.
+    pub author: Option<String>,
+}
+
+/// GET /api/v1/keys/:key_scope/max-epoch (l2-node 0.157.0, feature
+/// `key_max_epoch_v1`) — the highest epoch of `author`'s key wrapped to ANY of
+/// the CALLER's devices in this scope, including revoked or no longer listed
+/// devices (`max_epoch: null` = none). A client picks a fresh DM epoch above it,
+/// so it never mints at an epoch one of its own devices already used, even one
+/// the device directory no longer shows (protocol §8.2.3). Authenticated; only
+/// rows targeting the caller are read, and only their keys (no wrapped blobs).
+pub async fn get_key_max_epoch(
+    Extension(state): Extension<Arc<AppState>>,
+    Extension(auth_user): Extension<AuthUser>,
+    Path(key_scope_hex): Path<String>,
+    Query(params): Query<KeyMaxEpochParams>,
+) -> impl IntoResponse {
+    let scope_bytes = match hex::decode(&key_scope_hex) {
+        Ok(b) if b.len() == 32 => b,
+        _ => return (StatusCode::BAD_REQUEST, "key_scope must be 32-byte hex").into_response(),
+    };
+    let mut key_scope = [0u8; 32];
+    key_scope.copy_from_slice(&scope_bytes);
+    let target = auth_user.address.as_str();
+    let author = params.author.as_deref().filter(|a| !a.is_empty()).unwrap_or(target);
+    if author.len() > 128 {
+        return (StatusCode::BAD_REQUEST, "invalid author").into_response();
+    }
+    match state.storage.max_channel_key_epoch_for(
+        &key_scope,
+        target,
+        author,
+        crate::messages::router::MAX_CHANNEL_KEY_ENVELOPES_PER_SCOPE + 1,
+    ) {
+        Ok(max_epoch) => Json(serde_json::json!({
+            "key_scope": key_scope_hex,
+            "author": author,
+            "max_epoch": max_epoch,
+        }))
+        .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "Failed to read key max epoch");
             (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
         }
     }

@@ -281,6 +281,7 @@ fn build_router(config: &Config, app_state: Arc<AppState>) -> Router {
             get(routes::get_key_commitment),
         )
         .route("/api/v1/keys/{key_scope}", get(routes::get_key_envelope))
+        .route("/api/v1/keys/{key_scope}/max-epoch", get(routes::get_key_max_epoch))
         .route("/api/v1/media/upload", post(routes::upload_media))
         // Device identity management
         .route("/api/v1/devices/register", post(routes::register_device))

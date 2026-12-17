@@ -1023,14 +1023,74 @@ async fn get_keys_proof_serves_signed_envelope_and_device_claim() {
 }
 
 #[tokio::test]
+async fn key_max_epoch_reads_only_the_callers_rows_across_all_devices() {
+    let (r, _d) = router();
+    let (a, b) = (wallet(1), wallet(2));
+    let scope = [0x5a; 32];
+    let (d1, d2) = ("ab".repeat(32), "cd".repeat(32));
+    let st = r.storage();
+    // a's own key on two of a's devices (d2 e.g. revoked / unlisted).
+    st.put_channel_key_envelope_fww(&scope, &a.addr, &a.addr, &d1, 4, b"x", 64).unwrap();
+    st.put_channel_key_envelope_fww(&scope, &a.addr, &a.addr, &d2, 9, b"x", 64).unwrap();
+    // a's key wrapped to b, and b's own key: never visible to a's own query.
+    st.put_channel_key_envelope_fww(&scope, &b.addr, &a.addr, &d1, 30, b"x", 64).unwrap();
+    st.put_channel_key_envelope_fww(&scope, &a.addr, &b.addr, &d1, 12, b"x", 64).unwrap();
+    let state = state_for(r);
+    let ask = |who: &Key, author: Option<&str>, scope_hex: String| {
+        let state = state.clone();
+        let params = routes::KeyMaxEpochParams { author: author.map(str::to_string) };
+        let who = who.clone();
+        async move {
+            body_of(
+                routes::get_key_max_epoch(Extension(state), auth(&who), Path(scope_hex), Query(params))
+                    .await
+                    .into_response(),
+            )
+            .await
+        }
+    };
+    let (code, body) = ask(&a, None, hex::encode(scope)).await;
+    assert_eq!(code, StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["max_epoch"], 9, "spans every own device");
+    let (_, body) = ask(&a, Some(""), hex::encode(scope)).await;
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["max_epoch"], 9, "empty author = caller");
+    // Author b's key as wrapped to a (a's rows only): 12, not b's own rows.
+    let (_, body) = ask(&a, Some(&b.addr), hex::encode(scope)).await;
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["max_epoch"], 12);
+    // b asking for its own key sees nothing (no row targets b with author b).
+    let (_, body) = ask(&b, None, hex::encode(scope)).await;
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(v["max_epoch"].is_null());
+    let (code, _) = ask(&a, None, "zz".into()).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
 async fn health_advertises_key_commitment_feature() {
     let (r, _d) = router();
     let state = state_for(r);
     let res = routes::health(Extension(state)).await.into_response();
     let (_, body) = body_of(res).await;
     let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(v["features"], json!(["key_commitment_v1", "pq_kem_v1", "key_vault_v2"]));
-    assert!(v.get("pq_kem_activation_ms").is_none(), "testnet activation not set yet");
+    assert_eq!(v["features"], json!(["key_commitment_v1", "pq_kem_v1", "key_vault_v2", "key_max_epoch_v1"]));
+    // Test builds keep non-mainnet routers "unset" unless a test opts in.
+    assert!(v.get("pq_kem_activation_ms").is_none(), "unset in a default test router");
+}
+
+/// With the compiled testnet instant (l2-node 0.157.0), `/health` reports it
+/// so clients can check it matches theirs.
+#[tokio::test]
+async fn health_reports_the_testnet_activation_instant() {
+    let (r, _d) = router();
+    r.set_pq_activation_ms(crate::messages::router::PQ_KEM_ACTIVATION_MS_TESTNET);
+    let state = state_for(r);
+    let res = routes::health(Extension(state)).await.into_response();
+    let (_, body) = body_of(res).await;
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["pq_kem_activation_ms"], json!(1_799_366_400_000u64));
 }
 
 /// A 0x3A shaped the way sdk-js sends it — a MessagePack MAP with `bin`
