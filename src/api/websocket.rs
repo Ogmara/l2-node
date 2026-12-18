@@ -371,16 +371,17 @@ async fn submit_ws_envelope(state: &Arc<AppState>, wallet: &str, envelope: &serd
     if relay {
         super::routes::gossip_if_applicable(state, &raw_bytes).await;
     }
-    // Mention detection (the `Message` frame only, as before).
-    if !dm {
-        if let Some(ref engine) = state.notification_engine {
-            let engine = engine.clone();
-            tokio::spawn(async move {
-                if let Ok(env) = rmp_serde::from_slice::<crate::messages::envelope::Envelope>(&raw_bytes) {
-                    engine.process(&env).await;
-                }
-            });
-        }
+    // Mention detection and live WS delivery, for both frame variants: the
+    // frame does not constrain `msg_type`, and a DM submitted through the
+    // `Dm` frame must reach this node's sockets of both participants too
+    // (l2-node 0.157.1; gossip never loops back to the publisher).
+    if let Some(ref engine) = state.notification_engine {
+        let engine = engine.clone();
+        tokio::spawn(async move {
+            if let Ok(env) = rmp_serde::from_slice::<crate::messages::envelope::Envelope>(&raw_bytes) {
+                engine.process(&env).await;
+            }
+        });
     }
 }
 

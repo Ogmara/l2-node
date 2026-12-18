@@ -5303,6 +5303,19 @@ pub async fn send_dm(
                 .ok()
                 .filter(|_| !erased_on_arrival)
             {
+                // Live WS delivery to both participants' sockets on THIS node
+                // (l2-node 0.157.1) — DMs and DM edits/deletes, which share this
+                // route. Gossip never loops back to the publisher, so before
+                // this a DM between two users of the same node was never pushed
+                // (clients only saw it on a poll or reopen). Spawned before the
+                // bounded gossip wait below so it is not delayed by it.
+                if let Some(engine) = state.notification_engine.as_ref() {
+                    let engine = engine.clone();
+                    let envelope = envelope.clone();
+                    tokio::spawn(async move {
+                        engine.process(&envelope).await;
+                    });
+                }
                 if let Some(topic) = gossip_topic_for_envelope(&envelope, &state.klever_network) {
                     let (tx, rx) = tokio::sync::oneshot::channel();
                     let sent = state

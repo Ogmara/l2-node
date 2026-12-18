@@ -5,6 +5,26 @@ All notable changes to the Ogmara L2 node will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.157.1] - 2026-12-18
+
+### Fixed
+
+- **DMs between two users of the same node were never pushed live.**
+  `POST /api/v1/dm/{address}` stored and gossiped the DM but never handed it
+  to the notification engine, and gossip does not loop back to the
+  publisher — so neither participant's WebSocket on the sending node got the
+  `dm` event (clients only saw the DM on a poll or after reopening the
+  conversation; mobile has no poll). The handler now feeds an accepted DM —
+  and a DM edit or delete, which use the same route — to the engine like
+  `POST /api/v1/messages`, which pushes it to the sender's and recipient's
+  wallets only. The push is spawned before the bounded (≤ 1.5 s) gossip
+  publish wait, so it is not delayed by it. DM reactions are still not pushed
+  live on any path (their payload names no recipient); clients pick them up
+  on the next fetch. The WebSocket `dm` frame had the same gap
+  (mention detection and live delivery ran for the `message` frame only) and
+  now processes both frames. Test:
+  `send_dm_pushes_live_ws_event_to_both_participants`.
+
 ## [0.157.0] - 2026-12-16
 
 ### Changed

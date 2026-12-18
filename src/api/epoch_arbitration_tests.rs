@@ -1535,3 +1535,48 @@ fn cached_refusal_replays_the_same_code() {
     }
 }
 
+
+/// l2-node 0.157.1: a DM sent through `POST /api/v1/dm/{address}` is pushed
+/// live to both participants' sockets on this node. Gossip never loops back
+/// to the publisher, so before this a same-node DM only showed on a poll.
+#[tokio::test]
+async fn send_dm_pushes_live_ws_event_to_both_participants() {
+    let (r, _d) = router();
+    let (a, b) = (wallet(1), wallet(2));
+    let (tx, mut rx) = tokio::sync::broadcast::channel(16);
+    let engine = Arc::new(crate::notifications::engine::NotificationEngine::new(tx, None, None, 0));
+    let storage = r.storage().clone();
+    let identity = r.identity().clone();
+    let state = Arc::new(AppState::new(
+        storage, r, NODE.to_string(), NET.to_string(), String::new(), String::new(), None, identity, None,
+        Some(engine), None,
+    ));
+    let p = DirectMessagePayload {
+        recipient: b.addr.clone(),
+        conversation_id: crypto::compute_conversation_id(&a.addr, &b.addr),
+        content: vec![1, 2, 3],
+        nonce: [7; 24],
+        key_epoch: 1,
+        reply_to: None,
+        attachments: vec![],
+    };
+    let raw = sign_env(&a, MessageType::DirectMessage, rmp_serde::to_vec_named(&p).unwrap(), now());
+    let res = routes::send_dm(Extension(state.clone()), auth(&a), Path(b.addr.clone()), axum::body::Bytes::from(raw))
+        .await
+        .into_response();
+    let (st, body) = body_of(res).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let out = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+        .await
+        .expect("no live WS event for the DM")
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_str(&out.json).unwrap();
+    assert_eq!(v["type"], "dm");
+    assert_eq!(v["envelope"]["author"], a.addr.as_str());
+    match &out.audience {
+        crate::api::state::WsAudience::Wallets(w) => {
+            assert!(w.contains(&a.addr) && w.contains(&b.addr) && w.len() == 2, "{w:?}");
+        }
+        other => panic!("DM must target the two wallets only, got {other:?}"),
+    }
+}
