@@ -555,7 +555,7 @@ impl AnchoredRepair {
                 // that fails, the mirror row stays unwritten, so the next
                 // round sees the difference and retries.
                 if let MirrorKey::Delegation(user, device_key) = &parsed {
-                    if let Err(e) = self.apply_missed_revoke(user, device_key, &sc) {
+                    if let Err(e) = self.apply_missed_delegation_change(user, device_key, &sc) {
                         self.pending.remove(key);
                         return Err(e);
                     }
@@ -591,10 +591,32 @@ impl AnchoredRepair {
     /// mapping (what device authentication resolves through, shared cache
     /// included) with a revocation tombstone, and deactivate the node's own
     /// `DELEGATIONS` row — not only the mirror.
-    fn apply_missed_revoke(&self, user: &str, device_key: &str, confirmed: &[u8]) -> Result<()> {
+    ///
+    /// A live record newer than ours (l2-node 0.158.0) is a delegation the
+    /// scanner missed: apply it like the scanner does — a full one links the
+    /// device, a limited one ends the link its predecessor left.
+    fn apply_missed_delegation_change(&self, user: &str, device_key: &str, confirmed: &[u8]) -> Result<()> {
         let Ok(record) = serde_json::from_slice::<AnchoredDelegation>(confirmed) else { return Ok(()) };
         if record.revoked_at == 0 {
-            return Ok(());
+            let key = crate::storage::schema::encode_delegation_key(user, device_key);
+            let known = self
+                .storage
+                .get_cf(cf::DELEGATIONS, &key)?
+                .and_then(|b| serde_json::from_slice::<DelegationRecord>(&b).ok())
+                .is_some_and(|d| d.created_at >= record.created_at);
+            if known {
+                return Ok(());
+            }
+            self.identity.apply_chain_delegation(user, device_key, record.permissions, record.expires_at, record.created_at)?;
+            let row = DelegationRecord {
+                user_address: user.to_string(),
+                device_pub_key: device_key.to_string(),
+                permissions: record.permissions,
+                expires_at: record.expires_at,
+                created_at: record.created_at,
+                active: true,
+            };
+            return self.storage.put_cf(cf::DELEGATIONS, &key, &serde_json::to_vec(&row)?);
         }
         if let Some(device_address) = crate::storage::identity::device_address_from_hex_key(device_key) {
             if self.identity.revoke_device_from_chain(&device_address, user, record.revoked_at.saturating_mul(1000))? {
@@ -893,6 +915,65 @@ mod tests {
         // Round-3 W-B: v → w (scanner applied w) → v again. Our row changed
         // since the first sighting, so the old value is NOT written back.
         assert_eq!(decide_correction(Some(b"w"), b"v", Some(&p(b"v", Some(b"u"), 100)), due), Correction::Observe);
+    }
+
+    // l2-node 0.158.0, audit round 1: revoke + limited re-delegation both missed.
+    #[test]
+    fn a_missed_limited_redelegation_ends_the_old_mapping() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(dir.path()).unwrap();
+        let identity = crate::storage::identity::IdentityResolver::new(storage.clone());
+        let repair = AnchoredRepair::new(
+            storage.clone(),
+            reqwest::Client::new(),
+            "http://127.0.0.1:9".into(),
+            "klv1contract".into(),
+            Arc::new(tokio::sync::Mutex::new(None)),
+            Duration::ZERO,
+            None,
+            Default::default(),
+            identity.clone(),
+        );
+        let vk = ed25519_dalek::SigningKey::from_bytes(&[9; 32]).verifying_key();
+        let (hex, device) = (hex::encode(vk.to_bytes()), crate::crypto::device_pubkey_to_address(&vk).unwrap());
+        let key = crate::storage::schema::encode_delegation_key("klv1u", &hex);
+        let old = DelegationRecord {
+            user_address: "klv1u".into(),
+            device_pub_key: hex.clone(),
+            permissions: 7,
+            expires_at: 0,
+            created_at: 1,
+            active: true,
+        };
+        storage.put_cf(cf::DELEGATIONS, &key, &serde_json::to_vec(&old).unwrap()).unwrap();
+        identity
+            .register_device(&crate::storage::rocks::DeviceClaim {
+                device_address: device.clone(),
+                wallet_address: "klv1u".into(),
+                device_pubkey_hex: hex.clone(),
+                wallet_signature: String::new(),
+                registered_at: 1000,
+            })
+            .unwrap();
+        let confirmed = |permissions| {
+            anchored_state::encode(&AnchoredDelegation {
+                created_at: 5,
+                device_key: hex.clone(),
+                expires_at: 0,
+                permissions,
+                revoked_at: 0,
+                user: "klv1u".into(),
+            })
+            .unwrap()
+        };
+        repair.apply_missed_delegation_change("klv1u", &hex, &confirmed(1)).unwrap();
+        assert_eq!(identity.resolve(&device).unwrap(), device);
+        let row: DelegationRecord = serde_json::from_slice(&storage.get_cf(cf::DELEGATIONS, &key).unwrap().unwrap()).unwrap();
+        assert_eq!((row.permissions, row.created_at, row.active), (1, 5, true));
+        // The reverse: a missed FULL re-delegation links the device.
+        storage.put_cf(cf::DELEGATIONS, &key, &serde_json::to_vec(&DelegationRecord { permissions: 1, ..old }).unwrap()).unwrap();
+        repair.apply_missed_delegation_change("klv1u", &hex, &confirmed(7)).unwrap();
+        assert_eq!(identity.resolve(&device).unwrap(), "klv1u");
     }
 
     // Round-4 W1: a scanner write between two sightings discards the

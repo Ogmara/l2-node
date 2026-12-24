@@ -3964,6 +3964,15 @@ impl Storage {
             };
             let active = record.get("active").and_then(|v| v.as_bool()).unwrap_or(true);
             if !active { continue; }
+            // Limited or expiring delegations never map a device (l2-node
+            // 0.158.0). Missing fields count as limited.
+            let permissions = record.get("permissions").and_then(|v| v.as_u64()).and_then(|p| u8::try_from(p).ok());
+            let expires_at = record.get("expires_at").and_then(|v| v.as_u64());
+            if !matches!((permissions, expires_at), (Some(p), Some(e))
+                if crate::chain::types::delegation_grants_full_identity(p, e))
+            {
+                continue;
+            }
 
             // Convert hex pubkey → klv1 address
             let pubkey_bytes = match hex::decode(device_pub_hex) {
@@ -3980,6 +3989,12 @@ impl Storage {
                 Ok(a) => a,
                 Err(_) => continue,
             };
+
+            // Revoked over L2 after this delegation (l2-node 0.158.0).
+            let created_ms = record.get("created_at").and_then(|v| v.as_u64()).unwrap_or(0).saturating_mul(1000);
+            if self.get_device_revoked_at_for(&device_address, user)?.is_some_and(|r| r > created_ms) {
+                continue;
+            }
 
             // Skip if already mapped
             if self.exists_cf(cf::DEVICE_WALLET_MAP, device_address.as_bytes())? {
@@ -6610,6 +6625,20 @@ impl Storage {
         self.write_batch(batch)
     }
 
+    /// Delete both directions of a device mapping WITHOUT a revocation
+    /// tombstone (l2-node 0.158.0). Only for
+    /// `IdentityResolver::drop_unauthorized_mapping`, which has checked that
+    /// the device is mapped to `wallet_address`; a revocation must go through
+    /// [`Self::revoke_device`].
+    pub(crate) fn delete_device_mapping(&self, device_address: &str, wallet_address: &str) -> Result<()> {
+        let map_cf = self.cf_handle(cf::DEVICE_WALLET_MAP)?;
+        let devices_cf = self.cf_handle(cf::WALLET_DEVICES)?;
+        let mut batch = WriteBatch::default();
+        batch.delete_cf(&map_cf, device_address.as_bytes());
+        batch.delete_cf(&devices_cf, encode_wallet_device_key(wallet_address, device_address));
+        self.write_batch(batch)
+    }
+
     /// Revoke a device registration.
     ///
     /// Removes both the forward and reverse mappings. Returns `true` if the
@@ -6704,7 +6733,7 @@ impl Storage {
     /// Record (max-merge) a revocation of `device_address` by
     /// `wallet_address` at `revoked_at` that applies ONLY to that wallet's
     /// delegations of the device (see `revoke_device`).
-    fn put_scoped_device_revocation(&self, device_address: &str, wallet_address: &str, revoked_at: u64) -> Result<()> {
+    pub(crate) fn put_scoped_device_revocation(&self, device_address: &str, wallet_address: &str, revoked_at: u64) -> Result<()> {
         let key = Self::scoped_device_revocation_key(device_address, wallet_address);
         let prev = self
             .get_cf(cf::DEVICE_REVOCATIONS, &key)?

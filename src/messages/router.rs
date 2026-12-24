@@ -664,6 +664,12 @@ fn wrap_rejection(prefix: &str, e: String) -> String {
     }
 }
 
+/// `RouteResult::Rejected` reason for a `DeviceDelegation` a device authored
+/// (l2-node 0.158.0). Identity sync counts it as progress: peers on older
+/// versions serve these, and a run of them must not end a session before the
+/// wallet's later envelopes arrive.
+pub(crate) const DEVICE_AUTHORED_DELEGATION_REASON: &str = "a device delegation must be authored by the wallet itself";
+
 /// Rejection reason for step 4d (tiered identity). Shared with
 /// `network::handle_gossip_message`, which pattern-matches on this exact
 /// text to decide whether a `Rejected` result is a routine policy denial
@@ -1320,6 +1326,18 @@ impl MessageRouter {
             return RouteResult::Rejected(
                 "enc-key binding/revoke must be authored by the wallet itself".into(),
             );
+        }
+
+        // A `DeviceDelegation` links a device to its AUTHOR, so the author must
+        // be the wallet (l2-node 0.158.0). A linked device passes the signature
+        // check with its own key and resolves to the wallet: it could link
+        // further devices the wallet never approved, and those survived the
+        // first one's revocation. Any device address is refused, linked here or
+        // not. `Rejected`, not `Invalid`: older honest nodes still relay these.
+        if envelope.msg_type == MessageType::DeviceDelegation
+            && (crypto::is_device_address(&envelope.author) || envelope.author != resolved_author)
+        {
+            return RouteResult::Rejected(DEVICE_AUTHORED_DELEGATION_REASON.into());
         }
 
         // Step 4d: Tiered identity requirements.
@@ -14660,5 +14678,52 @@ mod pq_activation_constant_tests {
         assert_eq!(PQ_KEM_ACTIVATION_MS_TESTNET, 1_799_366_400_000);
         assert_eq!(pq_kem_activation_ms("testnet"), 1_799_366_400_000);
         assert_eq!(pq_kem_activation_ms("mainnet"), 0);
+    }
+}
+
+#[cfg(test)]
+mod device_authored_delegation_tests {
+    use super::*;
+    use crate::messages::types::{DelegationPermissions, DeviceDelegationPayload};
+    #[test]
+    fn a_linked_device_cannot_link_devices() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let storage = Storage::open(dir.path()).unwrap();
+        let identity = IdentityResolver::new(storage.clone());
+        let r = MessageRouter::new(storage.clone(), identity.clone(), None, "testnet".to_string(), usize::MAX, std::sync::Arc::new(crate::metrics::counters::NetworkCounters::new()), crate::config::RateLimitsConfig::default());
+        let w = crypto::pubkey_to_address(&crypto::generate_keypair().verifying_key()).unwrap();
+        let d = crypto::generate_keypair();
+        let e = crypto::generate_keypair();
+        let da = crypto::device_pubkey_to_address(&d.verifying_key()).unwrap();
+        let ea = crypto::device_pubkey_to_address(&e.verifying_key()).unwrap();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+        let secs = now / 1000 - 100;
+        identity.register_device(&crate::storage::rocks::DeviceClaim { device_address: da.clone(), wallet_address: w.clone(), device_pubkey_hex: hex::encode(d.verifying_key().to_bytes()), wallet_signature: String::new(), registered_at: secs * 1000 }).unwrap();
+        // D authors delegations of itself and of a second key E; the wallet signs nothing.
+        for (i, target) in [&d, &e].into_iter().enumerate() {
+            let ts = now + i as u64;
+            let th = hex::encode(target.verifying_key().to_bytes());
+            let claim = crate::network::private_channel_sync::device_delegation_claim_string("testnet", &th, &da, ts);
+            let p = DeviceDelegationPayload { device_pub_key: th, permissions: DelegationPermissions { can_send_messages: true, can_create_channels: true, can_update_profile: true }, expires_at: None, device_signature: hex::encode(signing::sign_klever_message(target, claim.as_bytes()).to_bytes()) };
+            let payload = rmp_serde::to_vec_named(&p).unwrap();
+            let msg_id = crypto::compute_msg_id("testnet", &d.verifying_key().to_bytes(), &payload, ts);
+            let env = Envelope { version: crate::messages::envelope::PROTOCOL_VERSION, msg_type: MessageType::DeviceDelegation, msg_id, author: da.clone(), timestamp: ts, lamport_ts: 0, payload, signature: signing::sign_klever_message(&d, claim.as_bytes()).to_bytes().to_vec(), relay_path: vec![], sig_alg: None, signer_pk: None };
+            let raw = rmp_serde::to_vec_named(&env).unwrap();
+            assert!(matches!(r.process_message(&raw), RouteResult::Rejected(_)), "target {i}");
+            assert!(storage.get_message(&msg_id).unwrap().is_none(), "not stored");
+            // As an older version left it: stored, indexed, applied.
+            storage.store_message(&msg_id, &raw).unwrap();
+            let idx = schema::encode_identity_envelope_key(&w, 0x31, ts, &msg_id);
+            storage.put_cf(schema::cf::IDENTITY_ENVELOPES, &idx, &[]).unwrap();
+        }
+        let eh = hex::encode(e.verifying_key().to_bytes());
+        identity.register_device(&crate::storage::rocks::DeviceClaim { device_address: ea.clone(), wallet_address: w.clone(), device_pubkey_hex: eh, wallet_signature: String::new(), registered_at: now + 1 }).unwrap();
+        // D itself is linked by a full on-chain delegation, E by nobody.
+        let rec = crate::chain::types::DelegationRecord { user_address: w.clone(), device_pub_key: hex::encode(d.verifying_key().to_bytes()), permissions: 7, expires_at: 0, created_at: secs, active: true };
+        storage.put_cf(schema::cf::DELEGATIONS, &schema::encode_delegation_key(&w, &rec.device_pub_key), &serde_json::to_vec(&rec).unwrap()).unwrap();
+        assert_eq!(crate::node::purge_device_authored_delegations(&storage).unwrap(), 1);
+        assert_eq!(storage.resolve_wallet(&da).unwrap(), Some(w.clone()));
+        assert_eq!(storage.resolve_wallet(&ea).unwrap(), None);
+        assert!(storage.prefix_iter_cf(schema::cf::IDENTITY_ENVELOPES, &[], 10).unwrap().is_empty(), "no longer served");
     }
 }

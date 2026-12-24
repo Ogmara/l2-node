@@ -775,7 +775,13 @@ pub mod state_keys {
     /// only the removed K5 device-signed `/devices/register` fallback could
     /// have created (l2-node 0.142.0, `node::purge_unauthorized_device_
     /// registrations`).
-    pub const DEVICE_REGISTRATIONS_PURGED_V1: &[u8] = b"migration_device_registrations_purged_v1";
+    /// V2 (l2-node 0.158.0): runs again, no longer keeping a device-signed row
+    /// for a limited or revoked on-chain delegation or a revoked envelope.
+    pub const DEVICE_REGISTRATIONS_PURGED_V2: &[u8] = b"migration_device_registrations_purged_v2";
+    /// Sentinel: set to 1 after the one-time removal of links created by
+    /// `DeviceDelegation`s a device authored (l2-node 0.158.0,
+    /// `node::purge_device_authored_delegations`).
+    pub const DEVICE_AUTHORED_DELEGATIONS_PURGED_V1: &[u8] = b"migration_device_authored_delegations_purged_v1";
     /// Sentinel: set to 1 after the one-time rebuild of the device enc-key
     /// directory from the stored envelopes (l2-node 0.156.0,
     /// `node::rebuild_enc_key_directory`).

@@ -247,6 +247,15 @@ async fn handle_authenticated_ws(socket: WebSocket, state: Arc<AppState>) {
     // Subscribe to broadcast channel for forwarding messages
     let mut broadcast_rx = state.ws_broadcast.subscribe();
 
+    // A device revoked or unlinked while connected must stop receiving the
+    // wallet's messages (l2-node 0.158.0); REST resolves on every request, a
+    // socket resolved only once. A cache lookup for a linked device; nothing
+    // for a wallet signing for itself.
+    let still_linked = || {
+        auth_address == wallet_address
+            || state.identity.resolve(&auth_address).is_ok_and(|w| w == wallet_address)
+    };
+
     // Process messages in both directions
     loop {
         tokio::select! {
@@ -254,6 +263,9 @@ async fn handle_authenticated_ws(socket: WebSocket, state: Arc<AppState>) {
             // audience includes this connection's authenticated wallet, so a
             // DM is delivered only to its participants, never to every client.
             Ok(out) = broadcast_rx.recv() => {
+                if !still_linked() {
+                    break;
+                }
                 if out.audience.allows(&wallet_address)
                     && sender
                         .send(Message::Text(out.json.clone().into()))
@@ -267,6 +279,9 @@ async fn handle_authenticated_ws(socket: WebSocket, state: Arc<AppState>) {
             client_msg = receiver.next() => {
                 match client_msg {
                     Some(Ok(Message::Text(text))) => {
+                        if !still_linked() {
+                            break;
+                        }
                         if let Err(e) = handle_ws_client_message(&text, &state, &wallet_address, &mut sender).await {
                             warn!(error = %e, "WebSocket client message error");
                         }
@@ -463,6 +478,90 @@ mod tests {
         let v = serde_json::json!({"version": 2, "msg_type": 0x3A, "payload": [1, 2, 3]});
         let bytes = rmp_serde::to_vec(&v).unwrap();
         assert_eq!(bytes[0], 0x83, "fixmap with 3 entries");
+    }
+
+    /// l2-node 0.158.0: a socket opened by a linked device ends when the
+    /// device is revoked, before anything more is delivered on it.
+    #[tokio::test]
+    async fn an_open_socket_ends_when_its_device_is_revoked() {
+        use tokio_tungstenite::tungstenite::Message as Frame;
+        let dir = tempfile::TempDir::new().unwrap();
+        let storage = crate::storage::rocks::Storage::open(dir.path()).unwrap();
+        let identity = crate::storage::identity::IdentityResolver::new(storage.clone());
+        let router = crate::messages::router::MessageRouter::new(
+            storage.clone(),
+            identity.clone(),
+            None,
+            "testnet".into(),
+            usize::MAX,
+            Arc::new(crate::metrics::counters::NetworkCounters::new()),
+            crate::config::RateLimitsConfig::default(),
+        );
+        let state = Arc::new(AppState::new(
+            storage, router, "wsNode".into(), "testnet".into(), String::new(), String::new(), None, identity.clone(),
+            None, None, None,
+        ));
+        let app = axum::Router::new()
+            .route("/ws", axum::routing::get(ws_authenticated))
+            .layer(Extension(state.clone()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let key = |seed: u8| ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
+        let wallet = crypto::pubkey_to_address(&key(1).verifying_key()).unwrap();
+        let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+        let mut sockets = Vec::new();
+        for seed in [2u8, 3] {
+            let sk = key(seed);
+            let device = crypto::device_pubkey_to_address(&sk.verifying_key()).unwrap();
+            identity
+                .register_device(&crate::storage::rocks::DeviceClaim {
+                    device_address: device.clone(),
+                    wallet_address: wallet.clone(),
+                    device_pubkey_hex: hex::encode(sk.verifying_key().to_bytes()),
+                    wallet_signature: String::new(),
+                    registered_at: ts,
+                })
+                .unwrap();
+            let nonce = format!("{seed:032x}");
+            let sig = signing::sign_auth_header(&sk, "testnet", "wsNode", &nonce, ts, "GET", WS_AUTH_PATH);
+            let frame = serde_json::json!({
+                "address": device,
+                "timestamp": ts,
+                "signature": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, sig.to_bytes()),
+                "nonce": nonce,
+            });
+            let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+            ws.send(Frame::text(frame.to_string())).await.unwrap();
+            sockets.push((ws, device));
+        }
+        let wait = std::time::Duration::from_secs(10);
+        tokio::time::timeout(wait, async {
+            while state.ws_broadcast.receiver_count() < 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("both sockets authenticated");
+        let dm = |json: &str| {
+            let frame = crate::api::state::WsOutbound {
+                audience: crate::api::state::WsAudience::Wallets(vec![wallet.clone()]),
+                json: json.into(),
+            };
+            assert!(state.ws_broadcast.send(Arc::new(frame)).is_ok());
+        };
+        dm("before");
+        for (ws, _) in &mut sockets {
+            let got = tokio::time::timeout(wait, ws.next()).await.unwrap().unwrap().unwrap();
+            assert_eq!(got.into_text().unwrap().as_str(), "before");
+        }
+        assert!(identity.revoke_device(&sockets[0].1, &wallet, ts + 1).unwrap());
+        dm("after");
+        let ended = tokio::time::timeout(wait, sockets[0].0.next()).await.expect("socket ends");
+        assert!(!matches!(ended, Some(Ok(Frame::Text(_)))), "nothing delivered after the revocation: {ended:?}");
+        let kept = tokio::time::timeout(wait, sockets[1].0.next()).await.unwrap().unwrap().unwrap();
+        assert_eq!(kept.into_text().unwrap().as_str(), "after", "the wallet's other device is unaffected");
     }
 
     #[tokio::test]

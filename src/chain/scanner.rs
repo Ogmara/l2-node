@@ -1451,62 +1451,18 @@ impl ChainScanner {
                     active: true,
                 };
                 let key = crate::storage::schema::encode_delegation_key(&user, &device_key);
-                let bytes = serde_json::to_vec(&record)?;
-                self.storage.put_cf(cf::DELEGATIONS, &key, &bytes)?;
-
-                // Also map the device so identity resolution works — through
-                // `IdentityResolver::register_device` (l2-node 0.142.0, W3), so
-                // the cross-wallet hijack guard applies to chain delegations
-                // too, and never for a device whose revocation tombstone is at
-                // or after this delegation (chain timestamps are SECONDS,
-                // tombstones milliseconds). The row carries no off-chain
-                // signature (`wallet_signature` empty): it is never a portable
-                // delegation proof.
-                let device = crate::storage::identity::device_address_from_hex_key(&device_key);
-                if let Some(device_address) = device {
-                    let ts_ms = timestamp.saturating_mul(1000);
-                    let revoked = self
-                        .storage
-                        .get_device_revoked_at_for(&device_address, &user)?
-                        // Strictly newer: a revoke and a re-delegation in the
-                        // same second (same block) apply in order, and the
-                        // revoke's tombstone (ts × 1000) must not drop the
-                        // re-delegation that follows it.
-                        .is_some_and(|r| r > ts_ms);
-                    // Never replace an existing same-wallet claim that is
-                    // wallet-signed (`/devices/register`) or at least as new
-                    // as this delegation (an L2 re-delegation a catching-up
-                    // node received before replaying this chain event) —
-                    // the mapping already exists, and lowering its
-                    // `registered_at` would let a replayed older revoke
-                    // unmap it (same rule as the router's L2 path).
-                    let has_newer_or_signed_row = self
-                        .storage
-                        .get_cf(cf::WALLET_DEVICES, &crate::storage::schema::encode_wallet_device_key(&user, &device_address))?
-                        .and_then(|b| rmp_serde::from_slice::<crate::storage::rocks::DeviceClaim>(&b).ok())
-                        .is_some_and(|c| {
-                            c.wallet_address == user && (!c.wallet_signature.is_empty() || c.registered_at >= ts_ms)
-                        })
-                        // A corrupt local mapping reads as "no signed row" (the
-                        // registration below then reports its own error) — it
-                        // must not fail the event, which would retry forever.
-                        && self.storage.resolve_wallet(&device_address).ok().flatten().as_deref() == Some(user.as_str());
-                    if revoked {
-                        warn!(user = %user, device = %device_address, "on-chain delegation predates a revocation; mapping not written");
-                    } else if has_newer_or_signed_row {
-                        debug!(user = %user, device = %device_address, "on-chain delegation: signed or newer registration row kept");
-                    } else {
-                        let claim = crate::storage::rocks::DeviceClaim {
-                            device_address: device_address.clone(),
-                            wallet_address: user.clone(),
-                            device_pubkey_hex: device_key.to_ascii_lowercase(),
-                            wallet_signature: String::new(),
-                            registered_at: ts_ms,
-                        };
-                        if let Err(e) = self.identity.register_device(&claim) {
-                            warn!(user = %user, device = %device_address, error = %e, "on-chain delegation mapping refused");
-                        }
-                    }
+                // Replaying an older event (cursor rewind) must not undo what
+                // a newer delegation of this key already decided.
+                let superseded = self
+                    .storage
+                    .get_cf(cf::DELEGATIONS, &key)?
+                    .and_then(|b| serde_json::from_slice::<DelegationRecord>(&b).ok())
+                    .is_some_and(|p| p.created_at > timestamp);
+                // Also map the device so identity resolution works — or, for a
+                // limited delegation, end the mapping an earlier one left.
+                if !superseded {
+                    self.storage.put_cf(cf::DELEGATIONS, &key, &serde_json::to_vec(&record)?)?;
+                    self.identity.apply_chain_delegation(&user, &device_key, permissions, expires_at, timestamp)?;
                 }
 
                 info!(user = %user, "Device delegated (on-chain)");
@@ -4087,6 +4043,60 @@ mod device_delegation_event_tests {
             expires_at: 0,
             timestamp: ts_secs,
         }
+    }
+
+    /// l2-node 0.158.0: a limited or expiring on-chain delegation grants no
+    /// L2 identity, and ends an older chain mapping whose revoke was missed.
+    #[tokio::test]
+    async fn limited_chain_delegation_does_not_map_the_device() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let storage = Storage::open(dir.path()).unwrap();
+        let sc = scanner(storage.clone());
+        let sk = ed25519_dalek::SigningKey::from_bytes(&[1; 32]);
+        let a = crate::crypto::pubkey_to_address(&sk.verifying_key()).unwrap();
+        let dev = |seed: u8| {
+            let vk = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]).verifying_key();
+            (hex::encode(vk.to_bytes()), crate::crypto::device_pubkey_to_address(&vk).unwrap())
+        };
+        let limited = |hex: &str, permissions: u8, expires_at: u64, timestamp: u64| ScEvent::DeviceDelegated {
+            user: a.clone(),
+            device_key: hex.to_string(),
+            permissions,
+            expires_at,
+            timestamp,
+        };
+        for (seed, permissions, expires_at) in [(20, 1, 0), (21, 6, 0), (22, 7, 9_999_999_999)] {
+            let (h, d) = dev(seed);
+            sc.handle_event(limited(&h, permissions, expires_at, 1_000), "").await.unwrap();
+            assert_eq!(sc.identity.resolve(&d).unwrap(), d, "permissions {permissions} expires {expires_at}");
+            let key = crate::storage::schema::encode_delegation_key(&a, &h);
+            assert!(storage.get_cf(cf::DELEGATIONS, &key).unwrap().is_some(), "chain record still kept");
+        }
+        // Full, then limited without a seen revoke: the old mapping ends,
+        // in the cache as well.
+        let (h, d) = dev(23);
+        sc.handle_event(event(&a, &h, 1_000), "").await.unwrap();
+        assert_eq!(sc.identity.resolve(&d).unwrap(), a);
+        sc.handle_event(limited(&h, 1, 0, 2_000), "").await.unwrap();
+        assert_eq!(sc.identity.resolve(&d).unwrap(), d);
+        // A later full delegation maps it again; replaying the older limited
+        // event does not undo that.
+        sc.handle_event(event(&a, &h, 3_000), "").await.unwrap();
+        sc.handle_event(limited(&h, 1, 0, 2_000), "").await.unwrap();
+        assert_eq!(sc.identity.resolve(&d).unwrap(), a);
+        // An existing wallet-signed L2 registration is untouched.
+        let (h, d) = dev(24);
+        storage
+            .register_device(&crate::storage::rocks::DeviceClaim {
+                device_address: d.clone(),
+                wallet_address: a.clone(),
+                device_pubkey_hex: h.clone(),
+                wallet_signature: "ab".repeat(64),
+                registered_at: 7,
+            })
+            .unwrap();
+        sc.handle_event(limited(&h, 1, 0, 4_000), "").await.unwrap();
+        assert_eq!(sc.identity.resolve(&d).unwrap(), a);
     }
 
     #[tokio::test]

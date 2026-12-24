@@ -8,6 +8,7 @@ use anyhow::Result;
 use dashmap::DashMap;
 use tracing::warn;
 
+use super::link_evidence::WalletLinkEvidence;
 use super::rocks::{DeviceClaim, Storage};
 
 /// Maximum number of cached device→wallet mappings.
@@ -37,6 +38,8 @@ pub struct IdentityResolver {
     /// them must evict the mapping for all — a per-clone copy kept a revoked
     /// device authenticating elsewhere until restart (l2-node 0.148.0).
     cache: std::sync::Arc<DashMap<String, String>>,
+    /// See [`Self::lock_writes`]. Shared by every clone, like the cache.
+    write_lock: std::sync::Arc<std::sync::Mutex<()>>,
     storage: Storage,
 }
 
@@ -54,6 +57,7 @@ impl IdentityResolver {
     pub fn new(storage: Storage) -> Self {
         Self {
             cache: std::sync::Arc::new(DashMap::new()),
+            write_lock: Default::default(),
             storage,
         }
     }
@@ -78,6 +82,15 @@ impl IdentityResolver {
                 // Cache positive result (bounded by MAX_CACHE_ENTRIES)
                 if self.cache.len() < MAX_CACHE_ENTRIES {
                     self.cache.insert(device_address.to_string(), wallet_addr.clone());
+                    // The mapping may have been removed between the read and
+                    // the insert; the remover's eviction then came too early
+                    // and the removed device would resolve until restart
+                    // (l2-node 0.158.0). Re-read after inserting.
+                    let current = self.storage.resolve_wallet(device_address);
+                    if !matches!(&current, Ok(Some(w)) if *w == wallet_addr) {
+                        self.cache.remove(device_address);
+                        return Ok(current?.unwrap_or_else(|| device_address.to_string()));
+                    }
                 }
                 Ok(wallet_addr)
             }
@@ -111,7 +124,26 @@ impl IdentityResolver {
     /// Same-wallet re-registrations (legitimate claim refresh) and
     /// fresh registrations into an unmapped device address both
     /// proceed normally.
+    ///
+    /// Also refused: a claim not newer than a revocation of the device by
+    /// this wallet. Callers check that first for a precise answer; repeating
+    /// it under the lock closes the gap in which a revoke could land between
+    /// their check and this write (l2-node 0.158.0).
     pub fn register_device(&self, claim: &DeviceClaim) -> Result<()> {
+        let _guard = self.lock_writes();
+        if let Some(revoked_at) =
+            self.storage.get_device_revoked_at_for(&claim.device_address, &claim.wallet_address)?
+        {
+            if claim.registered_at <= revoked_at {
+                anyhow::bail!("device {} was revoked at or after this claim", claim.device_address);
+            }
+        }
+        self.register_locked(claim)
+    }
+
+    /// [`Self::register_device`] with the write lock held and the revocation
+    /// checked by the caller.
+    fn register_locked(&self, claim: &DeviceClaim) -> Result<()> {
         // Resolve directly against storage (not the cache) to avoid
         // racing with concurrent revocations that may have just
         // invalidated a cached entry.
@@ -154,6 +186,11 @@ impl IdentityResolver {
         wallet_address: &str,
         revoked_at: u64,
     ) -> Result<bool> {
+        let _guard = self.lock_writes();
+        self.revoke_locked(device_address, wallet_address, revoked_at)
+    }
+
+    fn revoke_locked(&self, device_address: &str, wallet_address: &str, revoked_at: u64) -> Result<bool> {
         let revoked = self
             .storage
             .revoke_device(device_address, wallet_address, revoked_at)?;
@@ -173,6 +210,7 @@ impl IdentityResolver {
     /// the user out of a legitimately re-registered device. Returns whether
     /// the mapping was removed.
     pub fn revoke_device_from_chain(&self, device_address: &str, wallet_address: &str, revoked_at: u64) -> Result<bool> {
+        let _guard = self.lock_writes();
         let claim_key = super::schema::encode_wallet_device_key(wallet_address, device_address);
         if let Some(raw) = self.storage.get_cf(super::schema::cf::WALLET_DEVICES, &claim_key)? {
             // A claim dated beyond the drift window (synced before l2-node
@@ -188,7 +226,162 @@ impl IdentityResolver {
                 return Ok(false);
             }
         }
-        self.revoke_device(device_address, wallet_address, revoked_at)
+        self.revoke_locked(device_address, wallet_address, revoked_at)
+    }
+
+    /// Apply a live on-chain delegation of `device_key` (exact spelling) made
+    /// at `created_at_secs`: from the chain scanner, the anchored-state repair
+    /// sweep, or the startup reconciliation.
+    ///
+    /// Full (`delegation_grants_full_identity`): maps the device, unless a
+    /// STRICTLY newer tombstone applies (a revoke and a re-delegation in the
+    /// same block apply in order; chain time is seconds, tombstones are
+    /// milliseconds) or the existing same-wallet row is wallet-signed or at
+    /// least as new (lowering its `registered_at` would let a replayed older
+    /// revoke unmap it). The cross-wallet hijack guard applies. The row
+    /// carries no signature: it is never a portable delegation proof.
+    ///
+    /// Limited (l2-node 0.158.0): maps nothing, and unlinks the device unless
+    /// the wallet linked it another way
+    /// ([`Self::drop_unauthorized_mapping`]).
+    pub fn apply_chain_delegation(
+        &self,
+        user: &str,
+        device_key: &str,
+        permissions: u8,
+        expires_at: u64,
+        created_at_secs: u64,
+    ) -> Result<()> {
+        let Some(device_address) = device_address_from_hex_key(device_key) else { return Ok(()) };
+        if !crate::chain::types::delegation_grants_full_identity(permissions, expires_at) {
+            let unlinked = self.drop_unauthorized_mapping(device_key, user, Some(device_key), &mut None)?;
+            warn!(
+                user, device = %device_address, permissions, expires_at, unlinked,
+                "on-chain delegation with limited permissions or an expiry grants no L2 identity"
+            );
+            return Ok(());
+        }
+        let _guard = self.lock_writes();
+        let ts_ms = created_at_secs.saturating_mul(1000);
+        if self.storage.get_device_revoked_at_for(&device_address, user)?.is_some_and(|r| r > ts_ms) {
+            warn!(user, device = %device_address, "on-chain delegation predates a revocation; mapping not written");
+            return Ok(());
+        }
+        let claim_key = super::schema::encode_wallet_device_key(user, &device_address);
+        let keep_existing = self.is_mapped_to(&device_address, user)?
+            && self
+                .storage
+                .get_cf(super::schema::cf::WALLET_DEVICES, &claim_key)?
+                .and_then(|b| rmp_serde::from_slice::<DeviceClaim>(&b).ok())
+                .is_some_and(|c| {
+                    c.wallet_address == user && (!c.wallet_signature.is_empty() || c.registered_at >= ts_ms)
+                });
+        if keep_existing {
+            return Ok(());
+        }
+        let claim = DeviceClaim {
+            device_address,
+            wallet_address: user.to_string(),
+            device_pubkey_hex: device_key.to_ascii_lowercase(),
+            wallet_signature: String::new(),
+            registered_at: ts_ms,
+        };
+        // Refused (mapped to another wallet) or a corrupt local mapping: must
+        // not fail the chain event, which would retry forever.
+        if let Err(e) = self.register_locked(&claim) {
+            warn!(user, device = %claim.device_address, error = %e, "on-chain delegation mapping refused");
+        }
+        Ok(())
+    }
+
+    /// Unlink a device from `wallet_address` unless there is evidence that the
+    /// WALLET authorised the link (l2-node 0.158.0). Called for devices whose
+    /// link is in doubt: a limited on-chain delegation, or a delegation
+    /// envelope a device signed for the wallet.
+    ///
+    /// Evidence, any one of:
+    /// * a `/devices/register` row with its signature (device-signed ones are
+    ///   removed or stripped first, `node::purge_unauthorized_device_registrations`),
+    ///   or one `Storage::migrate_device_hrp` rewrote as JSON (chain-made JSON
+    ///   rows always carry `created_at`, those never do);
+    /// * the wallet's own unrevoked delegation, on-chain or as an envelope
+    ///   ([`WalletLinkEvidence::linked_at`]). `ended` is the exact spelling
+    ///   whose on-chain delegation is known to be limited or replaced (the
+    ///   contract compares key text).
+    ///
+    /// The row's time or an empty signature proves nothing: before 0.158.0 a
+    /// linked device could write such a row itself.
+    ///
+    /// `evidence` lets a startup pass reuse what was read for the same wallet;
+    /// everyone else passes `&mut None`.
+    ///
+    /// This is no revocation: the wallet may link the device over L2 at any
+    /// time. Only an on-chain revocation the node had skipped (the link row was
+    /// newer) gets its missing tombstone, for this wallet, so that an older
+    /// `DeviceDelegation` a peer still serves cannot link the device again.
+    /// Storage errors are returned before anything is removed. Returns whether
+    /// a mapping was removed.
+    pub fn drop_unauthorized_mapping(
+        &self,
+        device_key: &str,
+        wallet_address: &str,
+        ended: Option<&str>,
+        evidence: &mut Option<WalletLinkEvidence>,
+    ) -> Result<bool> {
+        use super::schema::{self, cf};
+        let Some(device_address) = device_address_from_hex_key(device_key) else { return Ok(false) };
+        let _guard = self.lock_writes();
+        if !self.is_mapped_to(&device_address, wallet_address)? {
+            return Ok(false);
+        }
+        let claim_key = schema::encode_wallet_device_key(wallet_address, &device_address);
+        let mut unsigned_row = None;
+        if let Some(raw) = self.storage.get_cf(cf::WALLET_DEVICES, &claim_key)? {
+            let registered_by_wallet = match rmp_serde::from_slice::<DeviceClaim>(&raw) {
+                Ok(c) if c.wallet_signature.is_empty() => {
+                    unsigned_row = Some(c);
+                    false
+                }
+                Ok(_) => true,
+                Err(_) => serde_json::from_slice::<serde_json::Value>(&raw)
+                    .is_ok_and(|v| v.is_object() && v.get("created_at").is_none()),
+            };
+            if registered_by_wallet {
+                return Ok(false);
+            }
+        }
+        let revoked_at = self.storage.get_device_revoked_at_for(&device_address, wallet_address)?;
+        let evidence = WalletLinkEvidence::cached(evidence, &self.storage, wallet_address)?;
+        if let Some(linked_at) = evidence.linked_at(device_key, revoked_at, ended) {
+            // The device may have written the row's time itself: one later than
+            // the wallet's own delegation would shield it from a revocation.
+            if let Some(row) = unsigned_row.filter(|r| r.registered_at > linked_at) {
+                let row = DeviceClaim { registered_at: linked_at, ..row };
+                self.storage.put_cf(cf::WALLET_DEVICES, &claim_key, &rmp_serde::to_vec(&row)?)?;
+            }
+            return Ok(false);
+        }
+        if let Some(at) = evidence.chain_revoked_at(device_key) {
+            self.storage.put_scoped_device_revocation(&device_address, wallet_address, at)?;
+        }
+        self.storage.delete_device_mapping(&device_address, wallet_address)?;
+        self.cache.remove(&device_address);
+        Ok(true)
+    }
+
+    /// Whether the stored mapping of `device_address` names `wallet_address`.
+    /// Compares raw bytes: a corrupt value is "no", only I/O errors fail.
+    fn is_mapped_to(&self, device_address: &str, wallet_address: &str) -> Result<bool> {
+        Ok(self
+            .storage
+            .get_cf(super::schema::cf::DEVICE_WALLET_MAP, device_address.as_bytes())?
+            .is_some_and(|w| w == wallet_address.as_bytes()))
+    }
+
+    /// Serialize mapping writes (register / revoke / drop) of every clone, so
+    /// a check and the write it allows are one step.
+    fn lock_writes(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.write_lock.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// Revocation tombstone applying to `wallet_address`'s delegation of

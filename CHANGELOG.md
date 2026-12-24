@@ -5,6 +5,62 @@ All notable changes to the Ogmara L2 node will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.158.0] - 2026-12-24
+
+### Security
+
+- **A linked device can no longer link other devices.** A `DeviceDelegation`
+  links a device to its author, and the node accepted one authored by an
+  already linked device. Such a device could link itself again or add further
+  devices without the wallet, and those kept the wallet's identity after the
+  first device was revoked. The author must now be the wallet itself, for local
+  submissions, gossip and sync. The official clients always did this.
+- **On-chain device delegations with limited permissions or an expiry no
+  longer give the device the wallet's full identity.** `delegateDevice` takes
+  a permission mask and an expiry, but the node mapped every delegated device
+  to the wallet and never looked at either: a "messages only" device could
+  create channels and edit the profile, and an expired one kept working
+  (confirmed on testnet). The L2 has no scoped device rights, so such a
+  delegation now maps nothing — the rule gossiped `DeviceDelegation`s already
+  follow. Full, non-expiring delegations are unchanged. The chain record and
+  its state proof are still kept.
+- **Cleanup at startup.** Each unlinked device is logged.
+  - Once: links made by a device-authored `DeviceDelegation` are removed, and
+    those messages are no longer served to other nodes.
+  - Once more: the 0.142.0 purge of registrations the device signed itself. A
+    limited or revoked on-chain delegation, or a revoked `DeviceDelegation`, no
+    longer keeps such a row.
+  - On every start: links that exist only because of a limited on-chain
+    delegation are removed, and delegations known only from the anchored state
+    are applied.
+
+  A device stays linked if the wallet registered it (signature on record), has
+  another active full on-chain delegation of it, or signed a `DeviceDelegation`
+  for it, and has not revoked it since, on-chain or over L2. Before 0.142.0 a
+  chain delegation could overwrite the registration record, so a properly
+  registered device may be unlinked. This records no new revocation, except an
+  on-chain one this node had skipped: an affected device can be linked again
+  over L2; on-chain, the limited delegation must be revoked or have expired
+  first. Until then its messages are no longer attributed to the wallet on this
+  node. Encryption keys the wallet published for the device stay until it
+  revokes them.
+- A limited delegation also ends an older full mapping of the same device
+  whose on-chain revoke this node missed, whether the scanner or the repair
+  sweep finds out. The sweep now also links a device whose full re-delegation
+  was missed.
+- **An open WebSocket ends when its device is revoked or unlinked.** It kept
+  receiving the wallet's direct messages until it disconnected.
+- A device mapping removed while another request was resolving it could stay in
+  the in-memory cache until restart, so a revoked device kept working. The
+  cache entry is now re-checked, linking and revoking no longer overlap, and
+  the revocation check is part of the same step as the link.
+- The device-map rebuild (startup migration and snapshot bootstrap) follows
+  the same rules, including revocations made over L2.
+
+Nodes on older versions still accept these links until they upgrade. A node
+that goes back to an older version and upgrades again keeps device-authored links
+accepted in between: that cleanup runs only once.
+
 ## [0.157.1] - 2026-12-18
 
 ### Fixed

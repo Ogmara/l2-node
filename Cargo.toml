@@ -1,6 +1,6 @@
 [package]
 name = "ogmara-node"
-version = "0.157.1"
+version = "0.158.0"
 edition = "2021"
 authors = ["Ogmara Contributors"]
 license = "MIT"
@@ -95,3 +95,5 @@ httpdate = "1.0"             # RFC 7231 HTTP-date parsing for If-Range / Last-Mo
 tokio = { version = "1.50", features = ["test-util", "macros"] }
 tempfile = "3"
 serde_urlencoded = "0.7"
+# WebSocket client for the API tests; the version axum already uses.
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect"] }

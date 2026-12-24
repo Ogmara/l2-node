@@ -7,6 +7,7 @@ pub mod channel_lifecycle;
 pub mod channel_purge;
 pub mod identity;
 pub mod key_commits;
+pub mod link_evidence;
 pub mod rocks;
 pub mod schema;
 pub mod snapshot;

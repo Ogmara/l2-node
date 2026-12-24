@@ -458,22 +458,6 @@ fn wallet_device_envelopes(
     out
 }
 
-/// `true` when `wallet`'s identity envelopes hold ANY stored
-/// `DeviceDelegation` naming `device_hex` (lowercase), signatures not
-/// re-checked — used only as a KEEP reason by the startup purge, where
-/// older claim formats would fail today's verification.
-///
-/// Relies on an invariant of the router: a `DeviceDelegation` envelope is
-/// only stored in `MESSAGES` / indexed in `IDENTITY_ENVELOPES` after
-/// `verify_device_delegation_claim` accepted both signatures (ingest order
-/// verify → store → index), so an unverified 0x31 envelope never reaches
-/// this index. Do not use it anywhere that must itself prove a delegation —
-/// use `lookup_pop_delegations` there.
-pub fn has_stored_delegation_envelope(storage: &Storage, wallet: &str, device_hex: &str) -> bool {
-    !wallet_device_envelopes(storage, wallet, crate::messages::types::MessageType::DeviceDelegation, device_hex)
-        .is_empty()
-}
-
 /// Stored dual-signed (proof-of-possession) delegations of `device_address`
 /// under `wallet`, newest first, BOTH signatures re-verified. Revocation is
 /// deliberately NOT applied here — callers decide the time window
@@ -4981,7 +4965,6 @@ mod device_claim_tests {
         store(&x.sk, &d.sk, ts - 2);
         assert!(lookup_pop_delegations(&s, NET, &d.addr, &w.addr).is_empty());
         assert!(lookup_device_delegation_proof(&s, NET, &d.addr, &w.addr).is_none());
-        assert!(has_stored_delegation_envelope(&s, &w.addr, &hex_pub(&d)), "existence only, for the purge");
         // Control: both genuine → included.
         store(&w.sk, &d.sk, ts - 1);
         let got = lookup_pop_delegations(&s, NET, &d.addr, &w.addr);

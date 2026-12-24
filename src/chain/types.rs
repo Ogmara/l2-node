@@ -213,6 +213,19 @@ pub struct DelegationRecord {
     pub active: bool,
 }
 
+/// Every permission bit `delegateDevice` knows (messages | channels | profile).
+pub const DELEGATION_PERMISSIONS_ALL: u8 = 0x07;
+
+/// Whether an on-chain delegation may map the device to the wallet
+/// (l2-node 0.158.0): all permissions and no expiry. The L2 has no scoped
+/// or expiring device rights — a mapped device acts with the wallet's full
+/// identity — so a limited delegation must grant nothing rather than
+/// everything. Same rule as for gossiped `DeviceDelegation`s
+/// (`MessageRouter::verify_device_delegation_claim`).
+pub fn delegation_grants_full_identity(permissions: u8, expires_at: u64) -> bool {
+    permissions & DELEGATION_PERMISSIONS_ALL == DELEGATION_PERMISSIONS_ALL && expires_at == 0
+}
+
 /// State anchor record from on-chain anchoring events.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StateAnchorRecord {

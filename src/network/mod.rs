@@ -5473,7 +5473,10 @@ impl NetworkService {
                             // the session (pre-0.156 clients re-published revoked
                             // keys on every start; a wallet's run of those must not
                             // end the session before its later bindings arrive).
-                            RouteResult::Rejected(ref reason) if crate::messages::router::is_enc_neutral_refusal(reason) => {
+                            RouteResult::Rejected(ref reason)
+                                if crate::messages::router::is_enc_neutral_refusal(reason)
+                                    || reason == crate::messages::router::DEVICE_AUTHORED_DELEGATION_REASON =>
+                            {
                                 admitted += 1;
                                 debug!(peer = %peer, wallet = %pending.wallet, reason = %reason, "identity-sync: envelope refused by policy (neutral)");
                             }
