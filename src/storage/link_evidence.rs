@@ -32,6 +32,12 @@ pub struct WalletLinkEvidence {
     signed: HashMap<String, u64>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often this test thread read a wallet's evidence from storage.
+    pub(crate) static LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl WalletLinkEvidence {
     /// The evidence for `wallet`, from `cache` if that is the wallet it holds.
     /// Valid while the wallet's delegations do not change.
@@ -45,6 +51,8 @@ impl WalletLinkEvidence {
 
     fn load(storage: &Storage, wallet: &str) -> Result<Self> {
         use crate::storage::anchored_state::{delegation_key, AnchoredDelegation};
+        #[cfg(test)]
+        LOADS.set(LOADS.get() + 1);
         let mut chain: HashMap<String, Vec<(String, u64)>> = HashMap::new();
         let prefix = schema::encode_delegation_key(wallet, "");
         for (_, raw) in storage.prefix_iter_cf(cf::DELEGATIONS, &prefix, usize::MAX)? {

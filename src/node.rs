@@ -303,11 +303,46 @@ pub(crate) fn purge_unauthorized_device_registrations(storage: &Storage, network
 /// (`IdentityResolver::drop_unauthorized_mapping`). Runs before the node's own
 /// resolver exists. Returns the number of unlinked devices.
 pub(crate) fn purge_device_authored_delegations(storage: &Storage) -> Result<usize> {
-    use crate::messages::types::{DeviceDelegationPayload, MessageType};
+    use crate::messages::types::DeviceDelegationPayload;
     use crate::storage::schema::cf;
+    // First what to unlink, then the unlinking wallet by wallet, so that each
+    // wallet's evidence is read once whatever order the envelopes are in; and
+    // only then the index rows, so that a failure is retried on the next start.
+    let mut linked: std::collections::BTreeMap<(String, String), String> = Default::default();
+    for_each_device_authored_delegation(storage, |_, env| {
+        let Ok(p) = rmp_serde::from_slice::<DeviceDelegationPayload>(&env.payload) else { return Ok(()) };
+        let Some(device) = crate::storage::identity::device_address_from_hex_key(&p.device_pub_key) else {
+            return Ok(());
+        };
+        if let Some(wallet) = storage.get_cf(cf::DEVICE_WALLET_MAP, device.as_bytes())? {
+            if let Ok(wallet) = String::from_utf8(wallet) {
+                linked.insert((wallet, p.device_pub_key.to_ascii_lowercase()), env.author);
+            }
+        }
+        Ok(())
+    })?;
     let identity = crate::storage::identity::IdentityResolver::new(storage.clone());
     let mut evidence = None;
     let mut purged = 0;
+    for ((wallet, device_key), linked_by) in &linked {
+        if identity.drop_unauthorized_mapping(device_key, wallet, None, &mut evidence)? {
+            purged += 1;
+            warn!(%wallet, %device_key, %linked_by, "unlinked a device that another device had linked without the wallet");
+        }
+    }
+    for_each_device_authored_delegation(storage, |key, _| storage.delete_cf(cf::IDENTITY_ENVELOPES, key))?;
+    storage.put_cf(cf::NODE_STATE, state_keys::DEVICE_AUTHORED_DELEGATIONS_PURGED_V1, &1u64.to_be_bytes())?;
+    Ok(purged)
+}
+
+/// Calls `each` with the index key and envelope of every stored
+/// `DeviceDelegation` authored by a device.
+fn for_each_device_authored_delegation(
+    storage: &Storage,
+    mut each: impl FnMut(&[u8], crate::messages::envelope::Envelope) -> Result<()>,
+) -> Result<()> {
+    use crate::messages::types::MessageType;
+    use crate::storage::schema::cf;
     let mut after: Option<Vec<u8>> = None;
     loop {
         let page = match &after {
@@ -323,35 +358,15 @@ pub(crate) fn purge_device_authored_delegations(storage: &Storage) -> Result<usi
             let Ok(msg_id) = <[u8; 32]>::try_from(&key[key.len() - 32..]) else { continue };
             let Some(raw) = storage.get_message(&msg_id)? else { continue };
             let Ok(env) = rmp_serde::from_slice::<crate::messages::envelope::Envelope>(&raw) else { continue };
-            if !crypto::is_device_address(&env.author) {
-                continue;
+            if crypto::is_device_address(&env.author) {
+                each(key, env)?;
             }
-            if let Ok(p) = rmp_serde::from_slice::<DeviceDelegationPayload>(&env.payload) {
-                let device = crate::storage::identity::device_address_from_hex_key(&p.device_pub_key);
-                let wallet = match &device {
-                    Some(d) => storage.get_cf(cf::DEVICE_WALLET_MAP, d.as_bytes())?.and_then(|w| String::from_utf8(w).ok()),
-                    None => None,
-                };
-                if let Some(wallet) = wallet {
-                    if identity.drop_unauthorized_mapping(&p.device_pub_key, &wallet, None, &mut evidence)? {
-                        purged += 1;
-                        warn!(
-                            %wallet, device_key = %p.device_pub_key, linked_by = %env.author,
-                            "unlinked a device that another device had linked without the wallet"
-                        );
-                    }
-                }
-            }
-            // Last: a failure above is retried on the next start.
-            storage.delete_cf(cf::IDENTITY_ENVELOPES, key)?;
         }
         if page.len() < DEVICE_PURGE_PAGE {
-            break;
+            return Ok(());
         }
         after = page.last().map(|(k, _)| k.clone());
     }
-    storage.put_cf(cf::NODE_STATE, state_keys::DEVICE_AUTHORED_DELEGATIONS_PURGED_V1, &1u64.to_be_bytes())?;
-    Ok(purged)
 }
 
 /// Startup check of the on-chain delegations (l2-node 0.158.0). Earlier
@@ -362,7 +377,9 @@ pub(crate) fn purge_device_authored_delegations(storage: &Storage) -> Result<usi
 ///
 /// First, live delegations the anchored mirror has and the `DELEGATIONS` rows
 /// lack or hold in an older state are applied: the repair sweep of 0.148-0.157
-/// recorded delegations the scanner had missed only in the mirror.
+/// recorded delegations the scanner had missed only in the mirror. Revokes the
+/// mirror holds are recorded and applied (l2-node 0.158.1,
+/// `IdentityResolver::settle_chain_revoke`).
 ///
 /// Runs in `Node::init` before the node's own `IdentityResolver` (and its
 /// cache) exists. On EVERY start, not once: a node that went back to an older
@@ -375,14 +392,22 @@ pub(crate) fn check_chain_delegations(storage: &Storage) -> Result<(usize, usize
     use crate::storage::anchored_state::{AnchoredDelegation, DELEGATION_PREFIX};
     use crate::storage::schema::cf;
     let identity = crate::storage::identity::IdentityResolver::new(storage.clone());
+    let revoke_evidence = std::cell::RefCell::new(None);
     let from_mirror = |value: &[u8]| -> Result<()> {
         let Ok(m) = serde_json::from_slice::<AnchoredDelegation>(value) else { return Ok(()) };
+        if m.revoked_at != 0 {
+            let at = m.revoked_at.saturating_mul(1000);
+            if identity.settle_chain_revoke(&m.device_key, &m.user, at, &mut revoke_evidence.borrow_mut())? {
+                warn!(wallet = %m.user, device_key = %m.device_key, "unlinked a device whose on-chain revoke this node had not applied");
+            }
+            return Ok(());
+        }
         let key = crate::storage::schema::encode_delegation_key(&m.user, &m.device_key);
         let known = storage
             .get_cf(cf::DELEGATIONS, &key)?
             .and_then(|b| serde_json::from_slice::<DelegationRecord>(&b).ok())
             .is_some_and(|d| d.created_at >= m.created_at);
-        if known || m.revoked_at != 0 {
+        if known {
             return Ok(());
         }
         identity.apply_chain_delegation(&m.user, &m.device_key, m.permissions, m.expires_at, m.created_at)?;
@@ -394,6 +419,8 @@ pub(crate) fn check_chain_delegations(storage: &Storage) -> Result<(usize, usize
             created_at: m.created_at,
             active: true,
         };
+        // The wallet's evidence just changed; read it again for its next row.
+        *revoke_evidence.borrow_mut() = None;
         storage.put_cf(cf::DELEGATIONS, &key, &serde_json::to_vec(&row)?)
     };
     // Rows are ordered by wallet, so each wallet's evidence is read once.
@@ -790,6 +817,11 @@ mod device_purge_tests {
     /// Store a wallet-authored `DeviceDelegation` of `d` at `ts`, indexed as
     /// the router would.
     fn store_l2_delegation(s: &Storage, w: &K, d: &K, ts: u64) {
+        store_delegation_by(s, w, &w.wallet, d, ts);
+    }
+
+    /// The same with any `author`, indexed under `w`.
+    fn store_delegation_by(s: &Storage, w: &K, author: &str, d: &K, ts: u64) {
         let payload = rmp_serde::to_vec_named(&crate::messages::types::DeviceDelegationPayload {
             device_pub_key: d.hex.clone(),
             permissions: crate::messages::types::DelegationPermissions {
@@ -806,7 +838,7 @@ mod device_purge_tests {
             version: 2,
             msg_type: crate::messages::types::MessageType::DeviceDelegation,
             msg_id,
-            author: w.wallet.clone(),
+            author: author.to_string(),
             timestamp: ts,
             lamport_ts: 0,
             payload,
@@ -1076,7 +1108,11 @@ mod device_purge_tests {
     // the device had written itself a newer row left no tombstone.
     #[test]
     fn a_skipped_chain_revoke_ends_the_older_envelope() {
-        for (signed_at, kept) in [(3_000, false), (5_500, true)] {
+        // `recorded`: whether the node that skipped the revoke left a
+        // tombstone (from 0.158.1) or not.
+        for (signed_at, kept, recorded) in
+            [(3_000, false, true), (5_500, true, true), (3_000, false, false), (5_500, true, false)]
+        {
             let dir = tempfile::TempDir::new().unwrap();
             let s = Storage::open(dir.path()).unwrap();
             let (w, d) = (key(1), key(2));
@@ -1093,13 +1129,133 @@ mod device_purge_tests {
             .unwrap();
             s.anchored_revoke(&w.wallet, &d.hex.to_ascii_uppercase(), 5).unwrap();
             let identity = crate::storage::identity::IdentityResolver::new(s.clone());
-            assert!(!identity.revoke_device_from_chain(&d.device, &w.wallet, 5_000).unwrap(), "row is newer");
+            if recorded {
+                assert!(!identity.revoke_device_from_chain(&d.device, &w.wallet, 5_000).unwrap(), "row is newer");
+            }
             assert_eq!(identity.drop_unauthorized_mapping(&d.hex, &w.wallet, None, &mut None).unwrap(), !kept);
             // Dropped: the skipped revoke now blocks the older envelope for good.
             let tombstone = s.get_device_revoked_at_for(&d.device, &w.wallet).unwrap();
-            assert_eq!(tombstone, (!kept).then_some(5_000));
+            assert_eq!(tombstone, (recorded || !kept).then_some(5_000));
             assert_eq!(identity.register_device(&chain_claim(&w, &d, signed_at, "")).is_err(), !kept);
         }
+    }
+
+    // l2-node 0.158.1: a skipped on-chain revoke is not forgotten when a
+    // limited on-chain delegation of the device follows and overwrites the
+    // mirror row, whether this version skipped it or an older one did.
+    #[test]
+    fn a_skipped_chain_revoke_survives_a_later_delegation() {
+        for (signed_at, by_older_version) in [(3_000, false), (3_000, true), (5_500, false), (5_500, true)] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let s = Storage::open(dir.path()).unwrap();
+            let (w, d) = (key(1), key(2));
+            let mirror = |permissions, created_at| crate::storage::anchored_state::AnchoredDelegation {
+                created_at,
+                device_key: d.hex.clone(),
+                expires_at: 0,
+                permissions,
+                revoked_at: 0,
+                user: w.wallet.clone(),
+            };
+            store_l2_delegation(&s, &w, &d, signed_at);
+            s.register_device(&chain_claim(&w, &d, 9_000, "")).unwrap();
+            let identity = crate::storage::identity::IdentityResolver::new(s.clone());
+            s.anchored_delegate(&mirror(7, 1)).unwrap();
+            s.anchored_revoke(&w.wallet, &d.hex, 5).unwrap();
+            if by_older_version {
+                check_chain_delegations(&s).unwrap();
+            } else {
+                assert!(!identity.revoke_device_from_chain(&d.device, &w.wallet, 5_000).unwrap());
+            }
+            assert_eq!(mapped(&s, &d), Some(w.wallet.clone()), "the newer link itself stays");
+            s.anchored_delegate(&mirror(1, 20)).unwrap();
+            identity.apply_chain_delegation(&w.wallet, &d.hex, 1, 0, 20).unwrap();
+            let kept = signed_at > 5_000;
+            assert_eq!(mapped(&s, &d).is_some(), kept, "signed at {signed_at}, older version: {by_older_version}");
+        }
+    }
+
+    // l2-node 0.158.1: the startup check ends a link older than a revoke only
+    // the mirror knows (snapshot bootstrap), and nothing else.
+    #[test]
+    fn the_startup_check_applies_revokes_from_the_mirror() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let s = Storage::open(dir.path()).unwrap();
+        let (w, other) = (key(1), key(9));
+        let d: Vec<K> = (10..17).map(key).collect();
+        for k in &d {
+            s.anchored_delegate(&crate::storage::anchored_state::AnchoredDelegation {
+                created_at: 1,
+                device_key: k.hex.clone(),
+                expires_at: 0,
+                permissions: 7,
+                revoked_at: 0,
+                user: w.wallet.clone(),
+            })
+            .unwrap();
+            s.anchored_revoke(&w.wallet, &k.hex, 5).unwrap();
+        }
+        // 0: older link; 1: older, wallet-signed; 2: newer; 3: same second;
+        // 4: another wallet's; 5: older row, delegated again in uppercase; 6: no time.
+        for (i, at, sig) in [(0, 1_000, ""), (1, 1_000, "ab"), (2, 5_001, ""), (3, 5_000, ""), (5, 1_000, "ab")] {
+            s.register_device(&chain_claim(&w, &d[i], at, sig)).unwrap();
+        }
+        s.register_device(&chain_claim(&other, &d[4], 1_000, "")).unwrap();
+        let upper = d[5].hex.to_ascii_uppercase();
+        let again = crate::chain::types::DelegationRecord {
+            user_address: w.wallet.clone(),
+            device_pub_key: upper.clone(),
+            permissions: 7,
+            expires_at: 0,
+            created_at: 6,
+            active: true,
+        };
+        let again_key = crate::storage::schema::encode_delegation_key(&w.wallet, &upper);
+        s.put_cf(cf::DELEGATIONS, &again_key, &serde_json::to_vec(&again).unwrap()).unwrap();
+        s.put_cf(cf::DEVICE_WALLET_MAP, d[6].device.as_bytes(), w.wallet.as_bytes()).unwrap();
+        for _ in 0..2 {
+            assert_eq!(check_chain_delegations(&s).unwrap().1, 0);
+            for (i, want) in [None, None, Some(&w), Some(&w), Some(&other), Some(&w), Some(&w)].into_iter().enumerate() {
+                assert_eq!(mapped(&s, &d[i]), want.map(|k| k.wallet.clone()), "device {i}");
+            }
+        }
+        for k in &d {
+            assert_eq!(s.get_device_revoked_at_for(&k.device, &w.wallet).unwrap(), Some(5_000));
+            assert_eq!(s.get_device_revoked_at_for(&k.device, &other.wallet).unwrap(), None, "never another wallet's");
+        }
+    }
+
+    // l2-node 0.158.1: envelopes naming devices of two wallets in turn must not
+    // make the cleanup read a wallet's evidence more than once.
+    #[test]
+    fn the_device_authored_purge_reads_each_wallet_once() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let s = Storage::open(dir.path()).unwrap();
+        let (a, b, author) = (key(1), key(2), key(3));
+        let d: Vec<K> = (10..14).map(key).collect();
+        for (i, k) in d.iter().enumerate() {
+            s.register_device(&chain_claim(if i % 2 == 0 { &a } else { &b }, k, 1_000, "")).unwrap();
+        }
+        // 0 and 1 are also linked by their wallets, 2 and 3 are not.
+        store_l2_delegation(&s, &a, &d[0], 500);
+        store_l2_delegation(&s, &b, &d[1], 500);
+        for i in 0..40u64 {
+            store_delegation_by(&s, &a, &author.device, &d[i as usize % 4], 2_000 + i);
+        }
+        let loads = || crate::storage::link_evidence::LOADS.get();
+        let before = loads();
+        assert_eq!(purge_device_authored_delegations(&s).unwrap(), 2);
+        assert_eq!(loads() - before, 2);
+        for (k, want) in d.iter().zip([Some(&a), Some(&b), None, None]) {
+            assert_eq!(mapped(&s, k), want.map(|w| w.wallet.clone()));
+        }
+        let left = s.prefix_iter_cf(cf::IDENTITY_ENVELOPES, &[], 100).unwrap();
+        assert_eq!(left.len(), 2, "only the wallets' own delegations are still served");
+        assert_eq!(s.get_stat(state_keys::DEVICE_AUTHORED_DELEGATIONS_PURGED_V1).unwrap(), 1);
+        // Interrupted while removing index rows: the retry finishes the rest.
+        store_delegation_by(&s, &a, &author.device, &d[2], 3_000);
+        assert_eq!(purge_device_authored_delegations(&s).unwrap(), 0);
+        assert_eq!(s.prefix_iter_cf(cf::IDENTITY_ENVELOPES, &[], 100).unwrap().len(), 2);
     }
 
     // Security audit: a pre-0.142.0 registration signed by the device itself

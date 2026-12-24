@@ -329,6 +329,14 @@ impl Storage {
             };
             let key = super::schema::encode_delegation_key(&d.user, &d.device_key);
             self.put_cf(cf::DELEGATIONS, &key, &serde_json::to_vec(&record)?)?;
+            // The scanner starts after the snapshot and never sees this revoke;
+            // without its tombstone an older `DeviceDelegation` synced from a
+            // peer would link the device again (l2-node 0.158.1).
+            if d.revoked_at != 0 {
+                if let Some(device) = super::identity::device_address_from_hex_key(&d.device_key) {
+                    self.put_scoped_device_revocation(&device, &d.user, d.revoked_at.saturating_mul(1000))?;
+                }
+            }
             counts.2 += 1;
         }
         Ok(counts)
@@ -405,6 +413,40 @@ mod tests {
         )
         .unwrap();
         assert_eq!(d["active"], false);
+    }
+
+    // l2-node 0.158.1: the scanner never sees a revoke from before the snapshot.
+    #[test]
+    fn a_revoke_from_a_snapshot_blocks_an_older_delegation() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Storage::open(dir.path()).unwrap();
+        let wallet = "klv1a";
+        for (seed, revoked_at) in [(1u8, 9), (2, 0)] {
+            let device_key = hex::encode(ed25519_dalek::SigningKey::from_bytes(&[seed; 32]).verifying_key().to_bytes());
+            let device = crate::storage::identity::device_address_from_hex_key(&device_key).unwrap();
+            s.anchored_delegate(&AnchoredDelegation {
+                created_at: 5,
+                device_key: device_key.clone(),
+                expires_at: 0,
+                permissions: 7,
+                revoked_at,
+                user: wallet.into(),
+            })
+            .unwrap();
+            s.derive_rows_from_anchored_state(100).unwrap();
+            let expected = (revoked_at != 0).then_some(9_000);
+            assert_eq!(s.get_device_revoked_at_for(&device, wallet).unwrap(), expected);
+            let claim = |registered_at| crate::storage::rocks::DeviceClaim {
+                device_address: device.clone(),
+                wallet_address: wallet.into(),
+                device_pubkey_hex: device_key.clone(),
+                wallet_signature: String::new(),
+                registered_at,
+            };
+            let identity = crate::storage::identity::IdentityResolver::new(s.clone());
+            assert_eq!(identity.register_device(&claim(8_000)).is_err(), revoked_at != 0);
+            identity.register_device(&claim(10_000)).unwrap();
+        }
     }
 
     #[test]

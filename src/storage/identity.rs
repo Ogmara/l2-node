@@ -207,8 +207,11 @@ impl IdentityResolver {
     /// `DeviceDelegation` or `/devices/register` re-mapping the device later)
     /// is newer than the chain event and is kept — otherwise replaying an old
     /// on-chain revoke, or a node filling its mirror on upgrade, would lock
-    /// the user out of a legitimately re-registered device. Returns whether
-    /// the mapping was removed.
+    /// the user out of a legitimately re-registered device. The revoke is then
+    /// still recorded as a tombstone (l2-node 0.158.1): it ends everything
+    /// older than itself, and the anchored mirror forgets it as soon as the
+    /// device is delegated on-chain again. Returns whether the mapping was
+    /// removed.
     pub fn revoke_device_from_chain(&self, device_address: &str, wallet_address: &str, revoked_at: u64) -> Result<bool> {
         let _guard = self.lock_writes();
         let claim_key = super::schema::encode_wallet_device_key(wallet_address, device_address);
@@ -223,6 +226,7 @@ impl IdentityResolver {
             if rmp_serde::from_slice::<DeviceClaim>(&raw)
                 .is_ok_and(|c| c.registered_at > revoked_at && c.registered_at <= latest_ok)
             {
+                self.storage.put_scoped_device_revocation(device_address, wallet_address, revoked_at)?;
                 return Ok(false);
             }
         }
@@ -363,6 +367,47 @@ impl IdentityResolver {
         }
         if let Some(at) = evidence.chain_revoked_at(device_key) {
             self.storage.put_scoped_device_revocation(&device_address, wallet_address, at)?;
+        }
+        self.storage.delete_device_mapping(&device_address, wallet_address)?;
+        self.cache.remove(&device_address);
+        Ok(true)
+    }
+
+    /// Startup: record an on-chain revoke (`revoked_at` in ms) the anchored
+    /// mirror holds, and end a link that is older than it. Such a link exists
+    /// where the node never processed the revoke itself (snapshot bootstrap
+    /// before l2-node 0.158.1). Stricter than [`Self::revoke_device_from_chain`]
+    /// because it runs on every start: a row without a readable time, one of
+    /// the same second, and a device the wallet delegated again since (in any
+    /// key spelling) are left alone. Returns whether a link was ended.
+    pub fn settle_chain_revoke(
+        &self,
+        device_key: &str,
+        wallet_address: &str,
+        revoked_at: u64,
+        evidence: &mut Option<WalletLinkEvidence>,
+    ) -> Result<bool> {
+        use super::schema::{self, cf};
+        let Some(device_address) = device_address_from_hex_key(device_key) else { return Ok(false) };
+        let _guard = self.lock_writes();
+        let known = self.storage.get_device_revoked_at_for(&device_address, wallet_address)?;
+        if known.is_none_or(|t| t < revoked_at) {
+            self.storage.put_scoped_device_revocation(&device_address, wallet_address, revoked_at)?;
+        }
+        let claim_key = schema::encode_wallet_device_key(wallet_address, &device_address);
+        let older = self.is_mapped_to(&device_address, wallet_address)?
+            && self
+                .storage
+                .get_cf(cf::WALLET_DEVICES, &claim_key)?
+                .and_then(|raw| rmp_serde::from_slice::<DeviceClaim>(&raw).ok())
+                .is_some_and(|c| c.registered_at < revoked_at);
+        if !older {
+            return Ok(false);
+        }
+        let revoked = known.max(Some(revoked_at));
+        let evidence = WalletLinkEvidence::cached(evidence, &self.storage, wallet_address)?;
+        if evidence.linked_at(device_key, revoked, None).is_some() {
+            return Ok(false);
         }
         self.storage.delete_device_mapping(&device_address, wallet_address)?;
         self.cache.remove(&device_address);

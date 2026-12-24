@@ -5,6 +5,30 @@ All notable changes to the Ogmara L2 node will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.158.1] - 2026-12-24
+
+Upgrade straight to this version; it contains everything in 0.158.0.
+
+### Security
+
+- **A skipped on-chain revoke is no longer forgotten.** An on-chain revoke that is
+  older than the device's current link does not end that link, and left no trace
+  except the anchored record, which the next on-chain delegation of the device
+  overwrites. If that delegation was a limited one, a `DeviceDelegation` from
+  before the revoke could keep the device linked. The revoke is now recorded
+  right away; revokes skipped by older versions are recorded at startup, as
+  long as the anchored record still has them.
+- **A device revoked on-chain could be linked again on a node set up from a
+  snapshot.** The scanner starts after the snapshot and never saw the revoke, so
+  an older `DeviceDelegation` synced from a peer was accepted. The snapshot now
+  records these revokes, and every start ends links that are older than one.
+
+### Fixed
+
+- The one-time cleanup of device-authored delegations could be slowed down by
+  envelopes that named devices of two wallets in turn: each one read a wallet's
+  delegations again. Every wallet is now read once.
+
 ## [0.158.0] - 2026-12-24
 
 ### Security

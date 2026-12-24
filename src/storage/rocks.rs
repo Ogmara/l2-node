@@ -6627,8 +6627,9 @@ impl Storage {
 
     /// Delete both directions of a device mapping WITHOUT a revocation
     /// tombstone (l2-node 0.158.0). Only for
-    /// `IdentityResolver::drop_unauthorized_mapping`, which has checked that
-    /// the device is mapped to `wallet_address`; a revocation must go through
+    /// `IdentityResolver::drop_unauthorized_mapping` and `settle_chain_revoke`
+    /// (which writes its own), after checking that the device is mapped to
+    /// `wallet_address`; any other revocation must go through
     /// [`Self::revoke_device`].
     pub(crate) fn delete_device_mapping(&self, device_address: &str, wallet_address: &str) -> Result<()> {
         let map_cf = self.cf_handle(cf::DEVICE_WALLET_MAP)?;
