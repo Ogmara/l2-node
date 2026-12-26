@@ -6089,7 +6089,13 @@ pub async fn remove_bookmark(
 
 // --- Channel Administration endpoints ---
 
-/// GET /api/v1/channels/:channel_id/members
+/// GET /api/v1/channels/:channel_id/members?page=1&limit=50
+///
+/// Members in address order. `page` starts at 1 (0 counts as 1), `limit` is at
+/// most 200. `total` counts the members of the channel, not of the page. Both
+/// stop at [`crate::storage::rocks::MEMBER_LIST_CAP`] members: a page beyond it
+/// is empty. Before l2-node 0.161.0 `page` was ignored and every page was the
+/// first one.
 pub async fn get_channel_members(
     Extension(state): Extension<Arc<AppState>>,
     auth_user: Option<Extension<AuthUser>>,
@@ -6102,31 +6108,22 @@ pub async fn get_channel_members(
     }
 
     let limit = params.limit.unwrap_or(50).min(200) as usize;
-    let prefix = channel_id.to_be_bytes();
+    let page = params.page.unwrap_or(1).max(1) as usize;
+    let offset = (page - 1).saturating_mul(limit);
 
-    match state
-        .storage
-        .prefix_iter_cf(cf::CHANNEL_MEMBERS, &prefix, limit)
-    {
-        Ok(entries) => {
-            let members: Vec<serde_json::Value> = entries
+    match state.storage.channel_members_page(channel_id, offset, limit) {
+        Ok((rows, total)) => {
+            let members: Vec<serde_json::Value> = rows
                 .into_iter()
-                .filter_map(|(key, value)| {
-                    if key.len() > 8 {
-                        let address = String::from_utf8(key[8..].to_vec()).ok()?;
-                        let record: serde_json::Value =
-                            serde_json::from_slice(&value).unwrap_or_default();
-                        Some(serde_json::json!({
-                            "address": address,
-                            "role": record.get("role").unwrap_or(&serde_json::json!("member")),
-                            "joined_at": record.get("joined_at").unwrap_or(&serde_json::json!(0)),
-                        }))
-                    } else {
-                        None
-                    }
+                .map(|(address, value)| {
+                    let record: serde_json::Value = serde_json::from_slice(&value).unwrap_or_default();
+                    serde_json::json!({
+                        "address": address,
+                        "role": record.get("role").unwrap_or(&serde_json::json!("member")),
+                        "joined_at": record.get("joined_at").unwrap_or(&serde_json::json!(0)),
+                    })
                 })
                 .collect();
-            let total = members.len();
             Json(serde_json::json!({
                 "members": members,
                 "total": total,
@@ -6304,8 +6301,7 @@ pub async fn get_channel_bots(
     bots.truncate(cfg.channel_bots_max_returned);
 
     // `total` is the number of entries in THIS response — not a channel-wide bot
-    // count. Stated explicitly because `/members` computes its `total` the same
-    // page-local way and that has been mistaken for a global count before.
+    // count (unlike `total` of `/members`, l2-node 0.161.0).
     Json(serde_json::json!({
         "bots": &bots,
         "total": bots.len(),
@@ -7798,7 +7794,8 @@ pub struct RegisterDeviceRequest {
     pub wallet_signature: String,
     /// Unix timestamp (ms) from the claim string.
     pub timestamp: u64,
-    /// **OPTIONAL** (l2-node 0.49.0+, P-0 dual-signed delegation):
+    /// **Required unless the device itself signs the request** (l2-node
+    /// 0.161.0; introduced in 0.49.0, P-0 dual-signed delegation):
     /// hex-encoded Ed25519 signature by the DEVICE key over the SAME
     /// canonical claim string the wallet signed
     /// (`ogmara-device-claim:{network}:{device_pubkey_hex}:{wallet_address}:{timestamp}`,
@@ -7812,9 +7809,9 @@ pub struct RegisterDeviceRequest {
     /// so a relaying node is never trusted: impersonating a wallet needs the
     /// wallet key, hijacking a device needs the device key.
     ///
-    /// Without this field the registration is **local-only** (back-compat with
-    /// pre-0.49 clients and the K5 device-signed-claim flow) — peers learn the
-    /// mapping later via identity-sync backfill (P-1) or never.
+    /// Without this field a registration sent by the device is **local-only**
+    /// (back-compat with pre-0.49 clients) — peers learn the mapping later via
+    /// identity-sync backfill (P-1) or never.
     #[serde(default)]
     pub device_signature: Option<String>,
 }
@@ -7834,9 +7831,18 @@ pub(crate) fn device_registration_revoked(
     Ok(storage.get_device_revoked_at_for(device, wallet)?.is_some_and(|r| ts <= r))
 }
 
+/// `true` when `signature_hex` is the device key's signature over `claim`.
+fn device_signed_claim(device: &ed25519_dalek::VerifyingKey, claim: &str, signature_hex: Option<&str>) -> bool {
+    signature_hex
+        .and_then(|h| hex::decode(h).ok())
+        .and_then(|b| ed25519_dalek::Signature::from_slice(&b).ok())
+        .is_some_and(|sig| crate::crypto::signing::verify_klever_message(device, claim.as_bytes(), &sig).is_ok())
+}
+
 /// POST /api/v1/devices/register — register a device key under a wallet.
 ///
-/// Verifies the wallet-signed claim:
+/// The device must sign the request itself, or co-sign the claim
+/// (`device_signature`). Verifies the wallet-signed claim:
 ///   claim = "ogmara-device-claim:{network}:{device_pubkey_hex}:{wallet_address}:{timestamp}"
 ///   signed by wallet key using Klever message signing format.
 pub async fn register_device(
@@ -7941,6 +7947,24 @@ pub async fn register_device(
             "Device registration failed: wallet signature invalid"
         );
         return (StatusCode::UNAUTHORIZED, "wallet signature verification failed").into_response();
+    }
+
+    // The device must agree too (l2-node 0.161.0). A request signed by the
+    // device key itself shows that; anyone else (the wallet, or another of its
+    // devices) must supply the device's signature over the same claim.
+    // Otherwise a wallet could claim a stranger's device key that is not
+    // linked yet: its messages and memberships would count as the wallet's,
+    // and its owner could no longer link it.
+    if auth_user.signing_address != device_address
+        && !device_signed_claim(&device_verifying_key, &claim_string, body.device_signature.as_deref())
+    {
+        tracing::warn!(
+            device = %device_address,
+            wallet = %body.wallet_address,
+            "Device registration failed: no valid device signature"
+        );
+        return (StatusCode::UNAUTHORIZED, "device_signature required: the device must sign the claim too")
+            .into_response();
     }
 
     // Check device limit per wallet.

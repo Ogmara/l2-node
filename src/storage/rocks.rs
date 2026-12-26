@@ -25,6 +25,10 @@ pub const MAX_INDEXED_MEMBERSHIP_ROWS_PER_AUTHOR: u8 = 32;
 /// A `CHANNEL_META_MSGS` membership row: `(msg_type, ts, msg_id)`.
 pub type MembershipRow = (u8, u64, [u8; 32]);
 
+/// Most members a channel's member list covers (`Storage::channel_members_page`):
+/// the 50 pages of 200 the clients read at most.
+pub const MEMBER_LIST_CAP: usize = 10_000;
+
 /// Kind of membership event passed to `Storage::index_membership_event`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MembershipEvent {
@@ -2631,6 +2635,41 @@ impl Storage {
         }
 
         Ok(count)
+    }
+
+    /// One page of a channel's members, `(address, row)` in address order, and
+    /// how many members the channel has. Looks at no more than
+    /// [`MEMBER_LIST_CAP`] members, so neither a high `offset` nor a huge
+    /// channel makes the request expensive. A row whose key holds no address
+    /// is not counted: a page is only short when it is the last one.
+    pub fn channel_members_page(
+        &self,
+        channel_id: u64,
+        offset: usize,
+        limit: usize,
+    ) -> Result<(Vec<(String, Vec<u8>)>, usize)> {
+        let prefix = channel_id.to_be_bytes();
+        let cf = self
+            .db
+            .cf_handle(cf::CHANNEL_MEMBERS)
+            .context("column family 'channel_members' not found")?;
+        let mut iter = self.db.raw_iterator_cf(&cf);
+        iter.seek(prefix);
+        let mut rows = Vec::new();
+        let mut total = 0;
+        while total < MEMBER_LIST_CAP {
+            let Some(address) = iter.key().and_then(|k| k.strip_prefix(&prefix[..])) else { break };
+            if let Some(address) = std::str::from_utf8(address).ok().filter(|a| !a.is_empty()) {
+                if total >= offset && rows.len() < limit {
+                    rows.push((address.to_string(), iter.value().unwrap_or_default().to_vec()));
+                }
+                total += 1;
+            }
+            iter.next();
+        }
+        // An iterator also ends on a read error: never pass that off as the end.
+        iter.status().context("reading channel members")?;
+        Ok((rows, total))
     }
 
     /// Iterate over a column family starting strictly after a given key.
@@ -9418,5 +9457,24 @@ mod membership_index_tests {
         let o = s.index_membership_event(CID, W, MembershipEvent::Removal, 200, &id(2)).unwrap();
         assert_eq!(o.leave_superseded_by_join, None);
         assert_eq!(o.indexed.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod channel_members_page_tests {
+    use super::*;
+
+    #[test]
+    fn list_and_count_stop_at_the_cap() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let s = Storage::open(dir.path()).unwrap();
+        for i in 0..MEMBER_LIST_CAP + 5 {
+            s.put_cf(cf::CHANNEL_MEMBERS, &crate::storage::schema::encode_channel_member_key(1, &format!("klv1{i:06}")), b"{}").unwrap();
+        }
+        let (rows, total) = s.channel_members_page(1, MEMBER_LIST_CAP - 2, 200).unwrap();
+        assert_eq!((rows.len(), total), (2, MEMBER_LIST_CAP));
+        let (rows, total) = s.channel_members_page(1, MEMBER_LIST_CAP, 200).unwrap();
+        assert_eq!((rows.len(), total), (0, MEMBER_LIST_CAP));
+        assert_eq!(s.channel_members_page(2, 0, 200).unwrap(), (vec![], 0));
     }
 }

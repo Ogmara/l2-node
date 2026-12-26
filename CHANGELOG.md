@@ -5,6 +5,25 @@ All notable changes to the Ogmara L2 node will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.161.0] - 2026-12-26
+
+### Security
+
+- **A wallet could register a device key that belongs to somebody else.** As long as that device was
+  not linked yet, its messages then counted as the wallet's, and its owner could no longer link it.
+  `POST /api/v1/devices/register` now requires the device's own signature: either the device sends
+  the request itself, or the claim carries a valid `device_signature`. A request of the wallet without it gets a 401.
+  The Ogmara apps and sdk-js always send it.
+  Still open: the contract's `delegateDevice` takes no signature of the device, so a registered wallet
+  can link a foreign device key that is not linked yet by a paid transaction.
+
+### Fixed
+
+- **`GET /api/v1/channels/{id}/members` ignored `page`.** Every page was the first one, so apps did
+  not pass the channel key to members beyond the first 200 and read the same page up to 50 times. `total`
+  is now the number of members of the channel instead of the length of the page. Both cover at most
+  10,000 members.
+
 ## [0.160.0] - 2026-12-26
 
 ### Fixed

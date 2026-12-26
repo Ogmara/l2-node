@@ -1264,4 +1264,114 @@ mod http {
         assert_eq!(res.status(), StatusCode::OK);
         assert_eq!(storage.resolve_wallet(&d.addr).unwrap().as_deref(), Some(w.addr.as_str()));
     }
+
+    /// l2-node 0.161.0: a wallet cannot claim a device that did not agree.
+    #[tokio::test]
+    async fn a_wallet_cannot_register_a_device_without_its_signature() {
+        let (r, _d) = router(0);
+        // `w` claims `d`; `d` belongs to somebody else and is not linked yet.
+        let (w, d, own) = (wallet(73), device(74), device(75));
+        let storage = r.storage().clone();
+        let identity = r.identity().clone();
+        let state = Arc::new(AppState::new(
+            storage.clone(), r, NODE.to_string(), NET.to_string(), String::new(), String::new(), None, identity,
+            None, None, None,
+        ));
+        let app = axum::Router::new()
+            .route("/api/v1/devices/register", axum::routing::post(crate::api::routes::register_device))
+            .layer(axum::middleware::from_fn(crate::api::auth::auth_middleware))
+            .layer(axum::Extension(state));
+        let ts = now();
+        let sign = |k: &Key, claim: &str| hex::encode(signing::sign_klever_message(&k.sk, claim.as_bytes()).to_bytes());
+        let send = |caller: &Key, dev: &Key, device_signature: Option<String>| {
+            let mut body = json!({
+                "device_pubkey_hex": pub_hex(dev),
+                "wallet_address": w.addr,
+                "wallet_signature": sign(&w, &delegation_claim(dev, &w, ts)),
+                "timestamp": ts,
+            });
+            if let Some(s) = device_signature {
+                body["device_signature"] = json!(s);
+            }
+            let path = "/api/v1/devices/register";
+            let (t, n) = (now(), nonce());
+            let sig = signing::sign_auth_header(&caller.sk, NET, NODE, &n, t, "POST", path);
+            let req = Request::builder()
+                .method("POST")
+                .uri(path)
+                .header("content-type", "application/json")
+                .header("x-ogmara-auth", b64(&sig.to_bytes()))
+                .header("x-ogmara-address", &caller.addr)
+                .header("x-ogmara-timestamp", t.to_string())
+                .header("x-ogmara-nonce", n)
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            app.clone().oneshot(req)
+        };
+        // The wallet's own device, registered by itself: no co-signature needed.
+        assert_eq!(send(&own, &own, None).await.unwrap().status(), StatusCode::OK);
+        let claim = delegation_claim(&d, &w, ts);
+        let other_claim = delegation_claim(&own, &w, ts);
+        for caller in [&w, &own] {
+            for forged in [
+                None,
+                Some("zz".to_string()),
+                Some(sign(&w, &claim)),        // the wallet instead of the device
+                Some(sign(&d, &other_claim)),  // the device, over another claim
+            ] {
+                let res = send(caller, &d, forged).await.unwrap();
+                assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+            }
+        }
+        assert_eq!(storage.resolve_wallet(&d.addr).unwrap(), None, "no mapping written");
+        // With the device's signature the wallet may send the request.
+        assert_eq!(send(&w, &d, Some(sign(&d, &claim))).await.unwrap().status(), StatusCode::OK);
+        assert_eq!(storage.resolve_wallet(&d.addr).unwrap().as_deref(), Some(w.addr.as_str()));
+        // Linked now: the device registers itself again.
+        assert_eq!(send(&d, &d, None).await.unwrap().status(), StatusCode::OK);
+    }
+
+    /// l2-node 0.161.0: `page` was ignored, every page was the first one.
+    #[tokio::test]
+    async fn channel_members_are_paged() {
+        let (r, _d) = router(0);
+        let storage = r.storage().clone();
+        let identity = r.identity().clone();
+        const CID: u64 = 7;
+        let row = json!({"channel_id": CID, "channel_type": 0, "creator": "klv1c", "member_count": 0});
+        storage.put_cf(schema::cf::CHANNELS, &CID.to_be_bytes(), row.to_string().as_bytes()).unwrap();
+        for i in 0..5 {
+            storage.add_channel_member(CID, &format!("klv1m{i}"), 10 + i, "member").unwrap();
+        }
+        // Neighbours in key order: another channel, and a row without an address.
+        storage.put_cf(schema::cf::CHANNEL_MEMBERS, &schema::encode_channel_member_key(CID + 1, "klv1x"), b"{}").unwrap();
+        storage.put_cf(schema::cf::CHANNEL_MEMBERS, &CID.to_be_bytes(), b"{}").unwrap();
+        let state = Arc::new(AppState::new(
+            storage, r, NODE.to_string(), NET.to_string(), String::new(), String::new(), None, identity,
+            None, None, None,
+        ));
+        let app = axum::Router::new()
+            .route("/api/v1/channels/{channel_id}/members", axum::routing::get(crate::api::routes::get_channel_members))
+            .layer(axum::Extension(state));
+        let get = |query: &'static str| {
+            let app = app.clone();
+            async move {
+                let req = Request::builder().uri(format!("/api/v1/channels/{CID}/members{query}")).body(Body::empty()).unwrap();
+                let res = app.oneshot(req).await.unwrap();
+                assert_eq!(res.status(), StatusCode::OK, "{query}");
+                let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+                let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(v["total"], 5, "{query}");
+                v["members"].as_array().unwrap().iter().map(|m| m["address"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(get("").await.len(), 5);
+        assert_eq!(get("?page=1&limit=2").await, ["klv1m0", "klv1m1"]);
+        assert_eq!(get("?page=0&limit=2").await, ["klv1m0", "klv1m1"]);
+        assert_eq!(get("?page=2&limit=2").await, ["klv1m2", "klv1m3"]);
+        assert_eq!(get("?page=3&limit=2").await, ["klv1m4"]);
+        assert!(get("?page=4&limit=2").await.is_empty());
+        assert!(get("?page=4294967295&limit=200").await.is_empty());
+        assert!(get("?limit=0").await.is_empty());
+    }
 }
