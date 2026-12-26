@@ -5,6 +5,19 @@ All notable changes to the Ogmara L2 node will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.159.0] - 2026-12-26
+
+### Changed
+
+- **`api.rate_limit_per_ip` defaults to 300 requests per minute (was 100).** Devices in one
+  home share an IP, and one app start alone needs dozens of requests. A value set in
+  `ogmara.toml` is kept: nodes set up from the example file have `100` there and need
+  the change by hand.
+- **`GET /api/v1/health` has its own per-IP allowance** (600 per minute, burst 200) and no
+  longer counts against the general one. Clients choose their node by it: when the general
+  allowance was used up, the node also refused its health check, looked dead, and clients
+  moved to a slower node.
+
 ## [0.158.3] - 2026-12-26
 
 ### Fixed

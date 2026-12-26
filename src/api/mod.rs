@@ -83,7 +83,6 @@ fn build_router(config: &Config, app_state: Arc<AppState>) -> Router {
 
     // Public routes (no auth required)
     let public_routes = Router::new()
-        .route("/api/v1/health", get(routes::health))
         .route("/api/v1/network/stats", get(routes::network_stats))
         .route("/api/v1/network/nodes", get(routes::network_nodes))
         // v0.126.0 (SC 0.10.0) — everything a client needs to build a
@@ -460,7 +459,7 @@ fn build_router(config: &Config, app_state: Arc<AppState>) -> Router {
     };
 
     // Compose all routes with body size limit (10 MB for media uploads)
-    Router::new()
+    let limited = Router::new()
         .merge(public_routes)
         .merge(optional_auth_routes)
         .merge(auth_routes)
@@ -468,12 +467,50 @@ fn build_router(config: &Config, app_state: Arc<AppState>) -> Router {
         .merge(ws_routes)
         .merge(admin_routes)
         .layer(axum::extract::DefaultBodyLimit::max(10 * 1024 * 1024))
-        .layer(GovernorLayer::new(governor_conf).error_handler(governor_error_handler))
+        .layer(GovernorLayer::new(governor_conf).error_handler(governor_error_handler));
+
+    // `limited` is merged INTO the health router, not the other way round:
+    // `merge` keeps the 404 fallback of its argument, and that one must stay
+    // behind the general limiter.
+    health_routes(
+        get(routes::health),
+        app_state.trusted_proxies.clone(),
+        app_state.counters.clone(),
+    )
+        .merge(limited)
         .layer(cors)
         // Wraps the CORS layer: strips its grants from `/admin` responses.
         .layer(middleware::from_fn(admin_cors_guard))
         .layer(TraceLayer::new_for_http())
         .layer(axum::Extension(app_state))
+}
+
+/// `/health` with an allowance of its own (10 per second per IP, burst 200),
+/// independent of `api.rate_limit_per_ip`. Clients measure and choose nodes by
+/// it: when the general allowance was used up, a node also refused its health
+/// check, looked dead, and clients moved to a slower one (l2-node 0.159.0).
+fn health_routes(
+    health: axum::routing::MethodRouter,
+    trusted_proxies: Arc<crate::trusted_proxies::TrustedProxies>,
+    counters: Arc<crate::metrics::counters::NetworkCounters>,
+) -> Router {
+    let governor_conf = Arc::new(
+        GovernorConfigBuilder::default()
+            .per_millisecond(100)
+            .burst_size(200)
+            .key_extractor(rate_limit_key::TrustedProxyIpKeyExtractor::new(trusted_proxies))
+            .finish()
+            .expect("valid governor config"),
+    );
+    Router::new().route(
+        "/api/v1/health",
+        health.layer(GovernorLayer::new(governor_conf).error_handler(move |err| {
+            if matches!(err, tower_governor::errors::GovernorError::TooManyRequests { .. }) {
+                counters.inc_rate_limited();
+            }
+            err.into()
+        })),
+    )
 }
 
 /// The 3 governance write endpoints (create-proposal/vote/execute) each
@@ -710,6 +747,41 @@ mod admin_access_tests {
         let mut req = b.body(Body::empty()).unwrap();
         req.extensions_mut().insert(ConnectInfo(peer.parse::<std::net::SocketAddr>().unwrap()));
         app.clone().oneshot(req).await.unwrap()
+    }
+
+    /// l2-node 0.159.0: a client that used up the general allowance can still
+    /// check the node, and that check has a limit of its own.
+    #[tokio::test]
+    async fn health_has_its_own_rate_limit() {
+        let tp = Arc::new(crate::trusted_proxies::TrustedProxies::from_strings(&[]).unwrap());
+        let counters = Arc::new(crate::metrics::counters::NetworkCounters::new());
+        let general = GovernorConfigBuilder::default()
+            .per_second(60)
+            .burst_size(2)
+            .key_extractor(rate_limit_key::TrustedProxyIpKeyExtractor::new(tp.clone()))
+            .finish()
+            .unwrap();
+        let limited = Router::new()
+            .route("/api/v1/news", get(ok))
+            .layer(GovernorLayer::new(Arc::new(general)));
+        let app = health_routes(get(ok), tp, counters.clone()).merge(limited);
+        const PEER: &str = "203.0.113.7:50000";
+        let mut news = Vec::new();
+        for _ in 0..3 {
+            news.push(call(&app, Method::GET, "/api/v1/news", PEER, &[]).await.status());
+        }
+        assert_eq!(news, [StatusCode::OK, StatusCode::OK, StatusCode::TOO_MANY_REQUESTS]);
+        // Unknown paths count too (the fallback of the merged router).
+        assert_eq!(call(&app, Method::GET, "/nope", PEER, &[]).await.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(call(&app, Method::GET, "/nope", "203.0.113.9:1", &[]).await.status(), StatusCode::NOT_FOUND);
+        let mut good = 0;
+        for _ in 0..400 {
+            if call(&app, Method::GET, "/api/v1/health", PEER, &[]).await.status() == StatusCode::OK {
+                good += 1;
+            }
+        }
+        assert!((200..400).contains(&good), "{good}");
+        assert_eq!(call(&app, Method::GET, "/api/v1/health", "203.0.113.8:1", &[]).await.status(), StatusCode::OK);
     }
 
     const LOCAL: &str = "127.0.0.1:50000";

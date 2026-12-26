@@ -1926,7 +1926,7 @@ pub struct ApiConfig {
     /// CORS allowed origins.
     #[serde(default = "default_cors")]
     pub cors_origins: Vec<String>,
-    /// Rate limit per IP (requests per minute).
+    /// Rate limit per IP (requests per minute). `/api/v1/health` has its own allowance.
     #[serde(default = "default_rate_limit")]
     pub rate_limit_per_ip: u32,
     /// Trusted-proxy CIDRs for client-IP resolution (v0.42).
@@ -2907,7 +2907,7 @@ fn default_cors() -> Vec<String> {
     vec!["*".to_string()]
 }
 fn default_rate_limit() -> u32 {
-    100
+    300
 }
 fn default_pow_difficulty() -> u8 {
     20
@@ -4523,7 +4523,9 @@ listen_port = 41721
 # hardcode one website. Safe: writes are gated by request signatures, not
 # origin. Set an explicit list (e.g. ["https://my.app"]) for a private node.
 cors_origins = ["*"]
-rate_limit_per_ip = 100
+# Requests per minute and IP. Several devices at home share one IP, and an app
+# start alone needs dozens. `/api/v1/health` has its own allowance (600 per minute).
+rate_limit_per_ip = 300
 # Trusted-proxy CIDRs for client-IP resolution behind a reverse proxy
 # (v0.42). Each entry is a CIDR (`"10.0.0.0/8"`, `"2001:db8::/32"`) or
 # a bare address (`"192.0.2.5"`, `"::1"`). Loopback is always implicitly
