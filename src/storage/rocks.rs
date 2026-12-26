@@ -3584,6 +3584,21 @@ impl Storage {
         Ok(())
     }
 
+    /// Mark a snapshot apply as started, before its first destructive write:
+    /// record where the rollback checkpoint is and drop the "completed" mark
+    /// of an earlier apply, in one atomic write. With the old mark left in
+    /// place, the next start would take a half-finished apply for a complete
+    /// one and keep it (l2-node 0.158.3).
+    pub fn begin_snapshot_apply(&self, rollback_dir: &Path) -> Result<()> {
+        use super::schema::state_keys;
+        let state = self.cf_handle(cf::NODE_STATE)?;
+        let mut batch = WriteBatch::default();
+        batch.put_cf(&state, state_keys::SNAPSHOT_ROLLBACK_DIR, rollback_dir.to_string_lossy().as_bytes());
+        batch.delete_cf(&state, state_keys::SNAPSHOT_APPLIED_AT_HEIGHT);
+        drop(state);
+        self.write_batch(batch)
+    }
+
     /// Compute the snapshot Merkle root from per-CF roots in canonical order.
     ///
     /// `cf_roots` must be in the same order as

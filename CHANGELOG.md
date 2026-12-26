@@ -5,6 +5,30 @@ All notable changes to the Ogmara L2 node will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.158.3] - 2026-12-26
+
+### Fixed
+
+- **A crash during a second snapshot import could leave the node on incomplete
+  chain data.** The mark of an earlier, finished import made the next start take
+  the interrupted one for complete. The mark is now removed in the same write
+  that starts an import, so the next start restores the state from before it.
+  Only possible with `bootstrap_only_if_fresh = false` and
+  `allow_apply_over_existing = true`.
+- **A node that stopped in the middle of such a restore started empty.** If it
+  stopped between the two directory renames, the next start created an empty
+  database with a new node identity, and the real data stayed unused in
+  `snapshot_rollback_<ts>`. The next start now finishes the restore.
+
+### Security
+
+- **A crafted snapshot could make an import fail after the old data was
+  cleared.** The node then ran on incomplete data, and its next start went back
+  to the state from before the import, losing what it had received since. All
+  chunks are now checked before anything is written. One malicious peer among
+  the agreeing peers was enough if the node fetched the snapshot from it, also
+  with default settings on a fresh node.
+
 ## [0.158.2] - 2026-12-26
 
 ### Fixed

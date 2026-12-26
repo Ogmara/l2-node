@@ -373,6 +373,7 @@ async fn main() -> Result<()> {
             let config_path = resolve_config(&cli.config);
             let cfg = config::Config::load(&config_path)?;
             let db_path = cfg.node.data_dir.join("db");
+            node::finish_interrupted_rollback(&db_path)?;
             let storage = storage::rocks::Storage::open(&db_path)
                 .with_context(|| "opening RocksDB (is the node still running?)")?;
             let key = storage::schema::state_keys::CHAIN_BINDING;
@@ -432,6 +433,7 @@ async fn main() -> Result<()> {
 
             // Storage::open() takes a write lock; if the node is
             // running, this errors with a clear message.
+            node::finish_interrupted_rollback(&db_path)?;
             let storage = storage::rocks::Storage::open(&db_path)
                 .context(
                     "opening database for write — is the node still running? \

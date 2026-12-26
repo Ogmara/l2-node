@@ -728,9 +728,11 @@ pub struct BootstrapOutcome {
 /// Apply a verified snapshot to local storage.
 ///
 /// Pipeline (atomic-ish — see §5 of spec):
-/// 1. Verify no stale `SNAPSHOT_APPLIED_AT_HEIGHT` from a prior aborted apply.
+/// 1. Refuse a snapshot that is already applied, and validate every chunk.
+///    Nothing is written before this passes.
 /// 2. Create a rocksdb Checkpoint of the live DB at `data_dir/snapshot_rollback_<ts>`.
-/// 3. Persist the checkpoint path in `SNAPSHOT_ROLLBACK_DIR` (so the next
+/// 3. Persist the checkpoint path in `SNAPSHOT_ROLLBACK_DIR` and drop an
+///    earlier apply's `SNAPSHOT_APPLIED_AT_HEIGHT`, in one write (so the next
 ///    boot can detect a half-applied state).
 /// 4. For each CF in DOMAIN_CFS: `clear_cf` then `apply_snapshot_chunk` per chunk in seq order.
 /// 5. Backfill `DEVICE_WALLET_MAP` and `WALLET_DEVICES` from `DELEGATIONS`
@@ -755,7 +757,7 @@ pub fn apply_snapshot(
         "Applying snapshot to local storage"
     );
 
-    // 1. Pre-apply check — refuse if a previous apply didn't complete.
+    // 1. Pre-apply check — refuse a snapshot that is already applied.
     if let Some(prev) = storage.get_cf(cf::NODE_STATE, state_keys::SNAPSHOT_APPLIED_AT_HEIGHT)? {
         if let Ok(arr) = <[u8; 8]>::try_from(prev.as_slice()) {
             let prev_h = u64::from_be_bytes(arr);
@@ -774,6 +776,10 @@ pub fn apply_snapshot(
         }
     }
 
+    // Before the checkpoint and the marker: a snapshot refused here leaves the
+    // node exactly as it was (l2-node 0.158.3).
+    validate_chunks(chunks)?;
+
     // 2-3. Create rollback checkpoint.
     let ts_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -784,27 +790,40 @@ pub fn apply_snapshot(
         .create_checkpoint(&rollback_dir)
         .context("creating rollback checkpoint")?;
     storage
-        .put_cf(
-            cf::NODE_STATE,
-            state_keys::SNAPSHOT_ROLLBACK_DIR,
-            rollback_dir.to_string_lossy().as_bytes(),
-        )
-        .context("persisting rollback dir path")?;
+        .begin_snapshot_apply(&rollback_dir)
+        .context("marking the snapshot apply as started")?;
     info!(rollback_dir = %rollback_dir.display(), "Rollback checkpoint created");
 
-    // 4a. Pre-flight validation: every row in every JSON-valued CF must
-    // parse as valid JSON. Refusing the apply atomically here protects
-    // downstream consumers (API handlers `serde_json::from_slice` the
-    // values and would otherwise crash later on malformed data — a
-    // persistent DoS vector if a peer in the quorum is malicious).
-    // The chain scanner normally writes these values from on-chain
-    // events, so by accepting peer-supplied bytes here we'd bypass
-    // that implicit validation. (Audit finding Phase 2 Sec C3.)
+    write_snapshot(storage, manifest, chunks, cutoff_height)?;
+    Ok(BootstrapOutcome {
+        applied_at: manifest.block_height,
+        new_cursor: cutoff_height,
+        rollback_dir,
+    })
+}
+
+/// Check every chunk of a snapshot before anything is written: each expected
+/// CF is there, each chunk belongs to the CF it is listed under, and each row
+/// is valid.
+///
+/// The chain scanner normally writes these values from on-chain events, so
+/// accepting peer-supplied bytes would bypass that implicit validation, and
+/// malformed values would break readers later: a persistent DoS vector if a
+/// peer in the quorum is malicious (audit finding Phase 2 Sec C3).
+fn validate_chunks(chunks: &HashMap<String, DecodedChunks>) -> Result<()> {
     for cf_name in DOMAIN_CFS {
         let cf_payloads = chunks
             .get(*cf_name)
             .ok_or_else(|| anyhow!("decoded chunks missing for cf '{}'", cf_name))?;
         for chunk in cf_payloads {
+            if chunk.cf_name != *cf_name {
+                bail!(
+                    "chunk seq={} listed under cf '{}' says it belongs to '{}' — refusing apply",
+                    chunk.seq,
+                    cf_name,
+                    chunk.cf_name
+                );
+            }
             for (k, v) in &chunk.entries {
                 if let Err(e) = crate::storage::anchored_state::validate_row(k, v) {
                     bail!(
@@ -816,8 +835,21 @@ pub fn apply_snapshot(
             }
         }
     }
+    Ok(())
+}
 
-    // 4b. Apply each CF.
+/// Steps 4–7 of [`apply_snapshot`]: replace the stored rows. Everything here
+/// runs after the rollback marker is set, so an error or a crash is undone
+/// from the checkpoint at the next start.
+fn write_snapshot(
+    storage: &Storage,
+    manifest: &SnapshotManifest,
+    chunks: &HashMap<String, DecodedChunks>,
+    cutoff_height: u64,
+) -> Result<()> {
+    use crate::storage::schema::{cf, state_keys};
+
+    // 4. Apply each CF.
     for cf_name in DOMAIN_CFS {
         let cf_payloads = chunks
             .get(*cf_name)
@@ -885,12 +917,7 @@ pub fn apply_snapshot(
         new_cursor = cutoff_height,
         "Snapshot apply complete"
     );
-
-    Ok(BootstrapOutcome {
-        applied_at: manifest.block_height,
-        new_cursor: cutoff_height,
-        rollback_dir,
-    })
+    Ok(())
 }
 
 // --- Top-level orchestrator --------------------------------------------
@@ -1587,6 +1614,130 @@ mod tests {
         s.anchored_register_user("klv1a", "aa").unwrap();
         let key = ed25519_dalek::SigningKey::from_bytes(&[1u8; 32]);
         assert!(build_cache(&s, "testnet", "n", &key, 64, codec::NONE).is_err());
+    }
+
+    /// What a restart does with the database: open it and run the recovery.
+    fn restart(db_path: &std::path::Path) -> Storage {
+        crate::node::finish_interrupted_rollback(db_path).unwrap();
+        let storage = Storage::open(db_path).unwrap();
+        crate::node::check_snapshot_apply_recovery(storage, db_path).unwrap()
+    }
+
+    fn applied_at(storage: &Storage) -> Option<Vec<u8>> {
+        storage.get_cf(cf_names::NODE_STATE, schema::state_keys::SNAPSHOT_APPLIED_AT_HEIGHT).unwrap()
+    }
+
+    fn rollback_marker(storage: &Storage) -> Option<Vec<u8>> {
+        storage.get_cf(cf_names::NODE_STATE, schema::state_keys::SNAPSHOT_ROLLBACK_DIR).unwrap()
+    }
+
+    /// A second snapshot at `height`, with one user more than `seed_and_seal`.
+    fn newer_snapshot(height: u64) -> (SnapshotManifest, HashMap<String, DecodedChunks>) {
+        let (source, _dir) = fresh_storage();
+        seed_and_seal(&source, height - 1);
+        source.anchored_register_user("klv1c", "cc").unwrap();
+        let cp = source.compute_state_checkpoint().unwrap();
+        source.store_state_checkpoint(height, &cp).unwrap();
+        let (manifest, decoded) = build_decoded(&source);
+        assert_eq!(manifest.block_height, height);
+        (manifest, decoded)
+    }
+
+    // l2-node 0.158.3: the "completed" mark of the first apply made the next
+    // start keep a half-finished second one.
+    #[test]
+    fn a_crash_during_a_second_apply_is_rolled_back() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("db");
+        let (source, _source_dir) = fresh_storage();
+        let first_root = seed_and_seal(&source, 12_600);
+        let (first, first_chunks) = build_decoded(&source);
+
+        let target = Storage::open(&db_path).unwrap();
+        apply_snapshot(&target, dir.path(), &first, &first_chunks, 12_600).unwrap();
+        drop(target);
+        // The restart that lets the first mark outlive its rollback marker.
+        let target = restart(&db_path);
+        assert!(applied_at(&target).is_some());
+        assert!(rollback_marker(&target).is_none());
+
+        // The second apply stops after the old rows were cleared.
+        let (second, second_chunks) = newer_snapshot(13_500);
+        let rollback_dir = dir.path().join("snapshot_rollback_second");
+        target.create_checkpoint(&rollback_dir).unwrap();
+        target.begin_snapshot_apply(&rollback_dir).unwrap();
+        target.clear_cf(cf_names::ANCHORED_STATE).unwrap();
+        target.apply_snapshot_chunk(cf_names::ANCHORED_STATE, &second_chunks[cf_names::ANCHORED_STATE][0]).unwrap();
+        assert_ne!(target.compute_current_state_root().unwrap().0, first_root);
+        drop(target);
+
+        // The next start is back at the first snapshot, complete.
+        let target = restart(&db_path);
+        assert_eq!(target.compute_current_state_root().unwrap().0, first_root);
+        assert_eq!(target.get_chain_cursor().unwrap(), 12_600);
+        assert_eq!(applied_at(&target), Some(12_600u64.to_be_bytes().to_vec()));
+        assert!(rollback_marker(&target).is_none());
+
+        // And the second one can still be applied, and survives a restart.
+        apply_snapshot(&target, dir.path(), &second, &second_chunks, 13_500).unwrap();
+        drop(target);
+        let target = restart(&db_path);
+        assert_eq!(applied_at(&target), Some(13_500u64.to_be_bytes().to_vec()));
+        assert!(target.anchored_user("klv1c").unwrap().is_some());
+    }
+
+    // l2-node 0.158.3: the next start created an empty database, with a new
+    // node identity, next to the real data.
+    #[test]
+    fn a_rollback_stopped_between_its_renames_is_finished() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("db");
+        let target = Storage::open(&db_path).unwrap();
+        let root = seed_and_seal(&target, 12_600);
+        let rollback_dir = dir.path().join("snapshot_rollback_1");
+        target.create_checkpoint(&rollback_dir).unwrap();
+        target.begin_snapshot_apply(&rollback_dir).unwrap();
+        target.clear_cf(cf_names::ANCHORED_STATE).unwrap();
+        drop(target);
+        // An older failed import must not be picked ("9" sorts after "10").
+        let old = Storage::open(&dir.path().join("db_failed_apply_9")).unwrap();
+        old.begin_snapshot_apply(&dir.path().join("gone")).unwrap();
+        drop(old);
+        std::fs::rename(&db_path, dir.path().join("db_failed_apply_10")).unwrap();
+
+        let target = restart(&db_path);
+        assert_eq!(target.compute_current_state_root().unwrap().0, root);
+        assert!(rollback_marker(&target).is_none());
+        assert!(!rollback_dir.exists());
+        drop(target);
+
+        // Deleting `db` afterwards still gives a fresh start.
+        std::fs::remove_dir_all(&db_path).unwrap();
+        let target = restart(&db_path);
+        assert!(target.anchored_user("klv1a").unwrap().is_none());
+        assert_eq!(target.get_chain_cursor().unwrap(), 0);
+    }
+
+    // l2-node 0.158.3: this was only noticed after the old rows were cleared.
+    #[test]
+    fn a_chunk_listed_under_the_wrong_cf_changes_nothing() {
+        let dir = TempDir::new().unwrap();
+        let (source, _source_dir) = fresh_storage();
+        let first_root = seed_and_seal(&source, 12_600);
+        let (first, first_chunks) = build_decoded(&source);
+        let target = Storage::open(&dir.path().join("db")).unwrap();
+        apply_snapshot(&target, dir.path(), &first, &first_chunks, 12_600).unwrap();
+        let marker = rollback_marker(&target);
+        let entries = std::fs::read_dir(dir.path()).unwrap().count();
+
+        let (second, mut chunks) = newer_snapshot(13_500);
+        chunks.get_mut(cf_names::ANCHORED_STATE).unwrap().last_mut().unwrap().cf_name = "users".into();
+        assert!(apply_snapshot(&target, dir.path(), &second, &chunks, 13_500).is_err());
+
+        assert_eq!(target.compute_current_state_root().unwrap().0, first_root);
+        assert_eq!(applied_at(&target), Some(12_600u64.to_be_bytes().to_vec()));
+        assert_eq!(rollback_marker(&target), marker);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), entries, "no checkpoint left behind");
     }
 
     // --- Phase 3 rollback GC test ---

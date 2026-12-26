@@ -141,11 +141,18 @@ process with `kill -9` before "Snapshot apply complete" appears. Restart
 the node. The `SNAPSHOT_APPLIED_AT_HEIGHT` sentinel will be absent but
 the `snapshot_rollback_*` directory will exist.
 
-> **Phase 2 limitation:** automatic rollback-on-restart is **not yet
-> implemented**. After a crashed apply, manually restore by stopping
-> the node, replacing `data/db/` with the contents of
-> `data/snapshot_rollback_<ts>/`, and starting again. Phase 3 will wire
-> automatic restoration.
+Expect the start to log `Crashed snapshot apply detected — restoring from
+rollback checkpoint`, move the incomplete database to
+`data/db_failed_apply_<ts>/` and continue on the state from before the apply.
+
+If the node refuses to start because the rollback directory no longer exists,
+first look for `data/snapshot_rollback_<ts>/`. The node remembers its full path,
+so it does not find it after the data directory was moved: move the data
+directory back to the old path and start again. Delete nothing before that.
+
+If the directory really is gone, so is that state. Back up the node key first (`ogmara-node export-key`), then
+restore `data/db/` from a backup, or delete it and import the key into the
+fresh data directory.
 
 ### C. Hash-tampered chunk
 

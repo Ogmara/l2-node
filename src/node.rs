@@ -1850,6 +1850,9 @@ impl Node {
 
         // Open storage
         let db_path = data_dir.join("db");
+        // Before the open: it would create an empty database if a rollback
+        // was interrupted while `db` was moved aside.
+        finish_interrupted_rollback(&db_path)?;
         let storage =
             Storage::open(&db_path).with_context(|| "opening RocksDB storage")?;
 
@@ -4093,6 +4096,79 @@ fn check_chain_binding(storage: &Storage, config: &Config) -> Result<()> {
     Ok(())
 }
 
+/// Finish a rollback that stopped between the two renames of
+/// [`check_snapshot_apply_recovery`]: `db` is already moved to
+/// `db_failed_apply_<ts>`, but the checkpoint is not in its place yet.
+///
+/// Must run before `Storage::open(db_path)`, which would create an empty
+/// database there, with a new node identity, while the real data sits unused
+/// in the rollback directory.
+///
+/// The newest `db_failed_apply_*` names its checkpoint in
+/// `SNAPSHOT_ROLLBACK_DIR`. If that checkpoint is gone, the rollback finished
+/// long ago and `db` was deleted on purpose: nothing to do.
+pub(crate) fn finish_interrupted_rollback(db_path: &std::path::Path) -> Result<()> {
+    use crate::storage::schema::{cf, state_keys};
+
+    if db_path.try_exists().with_context(|| format!("checking {}", db_path.display()))? {
+        return Ok(());
+    }
+    let Some(parent) = db_path.parent() else { return Ok(()) };
+    if !parent.try_exists().with_context(|| format!("checking {}", parent.display()))? {
+        return Ok(());
+    }
+    let mut newest: Option<(u128, std::path::PathBuf)> = None;
+    for entry in std::fs::read_dir(parent).with_context(|| format!("reading {}", parent.display()))? {
+        let entry = entry.with_context(|| format!("reading {}", parent.display()))?;
+        let ts = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.strip_prefix("db_failed_apply_"))
+            .and_then(|ts| ts.parse::<u128>().ok());
+        if let Some(ts) = ts {
+            if newest.as_ref().map_or(true, |(n, _)| ts > *n) {
+                newest = Some((ts, entry.path()));
+            }
+        }
+    }
+    let Some((_, failed_path)) = newest else { return Ok(()) };
+
+    let marker = {
+        let failed = Storage::open(&failed_path).with_context(|| {
+            format!(
+                "{} is missing and {} cannot be read to find its rollback checkpoint",
+                db_path.display(),
+                failed_path.display()
+            )
+        })?;
+        failed
+            .get_cf(cf::NODE_STATE, state_keys::SNAPSHOT_ROLLBACK_DIR)
+            .context("reading SNAPSHOT_ROLLBACK_DIR")?
+    };
+    let Some(marker) = marker.filter(|m| !m.is_empty()) else { return Ok(()) };
+    let rollback_path = std::path::PathBuf::from(
+        String::from_utf8(marker).context("SNAPSHOT_ROLLBACK_DIR is not valid UTF-8")?,
+    );
+    if !rollback_path
+        .try_exists()
+        .with_context(|| format!("checking {}", rollback_path.display()))?
+    {
+        return Ok(());
+    }
+
+    warn!(
+        rollback_dir = %rollback_path.display(),
+        "Interrupted snapshot rollback detected — moving the rollback checkpoint into place"
+    );
+    std::fs::rename(&rollback_path, db_path).with_context(|| {
+        format!(
+            "promoting rollback checkpoint {} to {}",
+            rollback_path.display(),
+            db_path.display()
+        )
+    })
+}
+
 /// Detect and recover from a half-applied snapshot bootstrap (Phase 2).
 ///
 /// On boot, if `SNAPSHOT_ROLLBACK_DIR` is set in NODE_STATE but
@@ -4106,12 +4182,15 @@ fn check_chain_binding(storage: &Storage, config: &Config) -> Result<()> {
 ///   4. Reopening Storage from the restored dir.
 ///   5. Clearing `SNAPSHOT_ROLLBACK_DIR` so the next boot is clean.
 ///
+/// If the process stops between 2 and 3, [`finish_interrupted_rollback`]
+/// does step 3 at the next start.
+///
 /// If the rollback dir doesn't exist on disk (operator deleted it,
 /// disk failure, etc.) we refuse to boot with a clear error rather
 /// than silently start with a corrupt DB.
 ///
 /// Returns the (possibly recovered) Storage handle.
-fn check_snapshot_apply_recovery(storage: Storage, db_path: &std::path::Path) -> Result<Storage> {
+pub(crate) fn check_snapshot_apply_recovery(storage: Storage, db_path: &std::path::Path) -> Result<Storage> {
     use crate::storage::schema::{cf, state_keys};
 
     let rollback_raw = storage
@@ -4131,8 +4210,8 @@ fn check_snapshot_apply_recovery(storage: Storage, db_path: &std::path::Path) ->
 
     if sentinel_present {
         // Apply completed successfully; the rollback dir is just lingering.
-        // Clear the marker (the dir itself stays on disk until the scanner
-        // catches up — Phase 3 will GC it).
+        // Clear the marker. The scanner's GC finds the dir through it, so the
+        // dir now stays on disk until the operator deletes it.
         warn!(
             "Found lingering SNAPSHOT_ROLLBACK_DIR with sentinel present — clearing marker (apply was successful)"
         );

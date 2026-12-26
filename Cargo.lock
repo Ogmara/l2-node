@@ -2819,7 +2819,7 @@ dependencies = [
 
 [[package]]
 name = "ogmara-node"
-version = "0.158.2"
+version = "0.158.3"
 dependencies = [
  "anyhow",
  "axum",
