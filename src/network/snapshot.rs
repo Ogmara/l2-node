@@ -68,9 +68,9 @@ pub struct SnapshotManifest {
     /// Reserved for Phase 3 anchor verification — receivers don't trust this
     /// claim without independently checking Klever.
     pub last_verified_anchor_height: u64,
-    /// Cached counter — `TOTAL_USERS` at build time.
+    /// Users in the sealed checkpoint (not the local `TOTAL_USERS` counter).
     pub total_users: u64,
-    /// Cached counter — `TOTAL_CHANNELS` at build time.
+    /// Channels in the sealed checkpoint (not the local `TOTAL_CHANNELS` counter).
     pub total_channels: u64,
     /// Unix seconds when the cache was built.
     pub created_at: u64,

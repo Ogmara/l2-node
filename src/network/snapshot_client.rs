@@ -735,7 +735,7 @@ pub struct BootstrapOutcome {
 /// 4. For each CF in DOMAIN_CFS: `clear_cf` then `apply_snapshot_chunk` per chunk in seq order.
 /// 5. Backfill `DEVICE_WALLET_MAP` and `WALLET_DEVICES` from `DELEGATIONS`
 ///    (these CFs are excluded from the snapshot for privacy — re-derived here).
-/// 6. Write CHAIN_CURSOR = `cutoff_height`, TOTAL_USERS, TOTAL_CHANNELS.
+/// 6. Write CHAIN_CURSOR = `cutoff_height`; recount TOTAL_USERS, TOTAL_CHANNELS.
 /// 7. Write `SNAPSHOT_APPLIED_AT_HEIGHT` sentinel LAST (commit point).
 ///
 /// **Note:** `clear_snapshot_rollback_dir` should be called by the chain
@@ -862,13 +862,14 @@ pub fn apply_snapshot(
     storage
         .set_chain_cursor_with_mirror(cutoff_height)
         .context("setting chain_cursor after apply")?;
-    // Counters from the verified rows, not from the manifest's claim.
-    storage
-        .put_cf(cf::NODE_STATE, state_keys::TOTAL_USERS, &users.to_be_bytes())
-        .context("updating TOTAL_USERS")?;
-    storage
-        .put_cf(cf::NODE_STATE, state_keys::TOTAL_CHANNELS, &channels.to_be_bytes())
-        .context("updating TOTAL_CHANNELS")?;
+    // Counters from the rows this node holds, not from the manifest's claim
+    // and not from the derived counts: those leave out rows the node had
+    // before the apply. A failure must not fail the apply: the next start
+    // would then restore the older checkpoint, for a display-only number
+    // that every start recounts anyway (up to a row limit).
+    if let Err(e) = storage.recount_users_and_channels() {
+        warn!(error = %e, "Failed to recount users and channels after the snapshot apply");
+    }
 
     // 7. Commit point: sentinel written last.
     storage
@@ -1448,6 +1449,29 @@ mod tests {
         (cache.manifest, decoded)
     }
 
+    // l2-node 0.158.2: an apply over existing rows set the channel counter to
+    // 0, because channels already stored were left out of the count.
+    #[test]
+    fn apply_over_existing_rows_keeps_the_counters_right() {
+        let (source, _source_dir) = fresh_storage();
+        seed_and_seal(&source, 12_600);
+        let (manifest, decoded) = build_decoded(&source);
+
+        let (target, target_dir) = fresh_storage();
+        // Already stored: the snapshot's channel 7, a newer channel 8, and a
+        // user the snapshot does not have.
+        for id in [7u64, 8] {
+            target.put_cf(cf_names::CHANNELS, &id.to_be_bytes(), br#"{"channel_type":0}"#).unwrap();
+            target.increment_stat(schema::state_keys::TOTAL_CHANNELS).unwrap();
+        }
+        target.put_cf(cf_names::USERS, b"klv1new", br#"{"address":"klv1new"}"#).unwrap();
+        target.increment_stat(schema::state_keys::TOTAL_USERS).unwrap();
+
+        apply_snapshot(&target, target_dir.path(), &manifest, &decoded, manifest.block_height).unwrap();
+        assert_eq!(target.get_stat(schema::state_keys::TOTAL_CHANNELS).unwrap(), 2);
+        assert_eq!(target.get_stat(schema::state_keys::TOTAL_USERS).unwrap(), 3);
+    }
+
     /// End-to-end: seal a chain mirror, change it afterwards, build a
     /// snapshot, verify it, apply it to a fresh DB, and check the target
     /// holds exactly the sealed state — and nothing gossip-derived.
@@ -1498,6 +1522,7 @@ mod tests {
             .unwrap()
             .is_none());
         assert_eq!(target.get_stat(schema::state_keys::TOTAL_USERS).unwrap(), 2);
+        assert_eq!(target.get_stat(schema::state_keys::TOTAL_CHANNELS).unwrap(), 1);
 
         // Rollback dir was created and is openable.
         assert!(outcome.rollback_dir.exists());

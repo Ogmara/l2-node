@@ -195,6 +195,10 @@ fn stat_counter_merge(
     Some(total.to_be_bytes().to_vec())
 }
 
+/// Most rows per table the startup recount of users and channels reads
+/// ([`Storage::recount_users_and_channels_at_start`]).
+const MAX_STARTUP_RECOUNT_ROWS: u64 = 200_000;
+
 /// The signed envelope that produced a stored `settings_sync` / `key_vault`
 /// row (l2-node 0.153.0, G4): its `msg_id` (dm-sync serves the row by
 /// re-serving that original envelope from `MESSAGES`) and its signed
@@ -3735,7 +3739,71 @@ impl Storage {
         stats
     }
 
-    /// Rebuild stat counters by scanning existing data.
+    /// Number of rows in `cf_name`, or `None` if there are more than
+    /// `max_rows`. A read error is returned, never a count of the rows seen
+    /// before it.
+    fn count_rows(&self, cf_name: &str, max_rows: u64) -> Result<Option<u64>> {
+        let handle = self.cf_handle(cf_name)?;
+        let mut opts = rocksdb::ReadOptions::default();
+        opts.fill_cache(false);
+        let mut iter = self.db.raw_iterator_cf_opt(&handle, opts);
+        iter.seek_to_first();
+        let mut rows = 0u64;
+        while iter.valid() {
+            if rows == max_rows {
+                return Ok(None);
+            }
+            rows += 1;
+            iter.next();
+        }
+        iter.status().with_context(|| format!("counting rows of '{cf_name}'"))?;
+        Ok(Some(rows))
+    }
+
+    /// Set `TOTAL_USERS` and `TOTAL_CHANNELS` to the number of `USERS` and
+    /// `CHANNELS` rows (l2-node 0.158.2). Counts every row, without a
+    /// limit: only for rare work such as a snapshot apply. At startup use
+    /// [`Self::recount_users_and_channels_at_start`].
+    ///
+    /// Not atomic with concurrent row writes: rows added or removed at the
+    /// same moment can leave the counter off by that many. The next start
+    /// corrects it.
+    pub fn recount_users_and_channels(&self) -> Result<()> {
+        self.recount_up_to(u64::MAX)
+    }
+
+    /// Like [`Self::recount_users_and_channels`], run at every start so a
+    /// counter that drifted repairs itself. Bounded: anyone can add `USERS`
+    /// rows (a signed `ProfileUpdate` from a throwaway key is enough), so a
+    /// table above [`MAX_STARTUP_RECOUNT_ROWS`] keeps its stored counter.
+    pub fn recount_users_and_channels_at_start(&self) -> Result<()> {
+        self.recount_up_to(MAX_STARTUP_RECOUNT_ROWS)
+    }
+
+    /// Always writes, even when the counter already reads the same: a stored
+    /// negative total also reads as 0 (see [`Self::get_stat`]) and would
+    /// swallow later increments.
+    fn recount_up_to(&self, max_rows: u64) -> Result<()> {
+        use super::schema::state_keys;
+
+        for (cf_name, key) in
+            [(cf::USERS, state_keys::TOTAL_USERS), (cf::CHANNELS, state_keys::TOTAL_CHANNELS)]
+        {
+            let Some(rows) = self.count_rows(cf_name, max_rows)? else {
+                tracing::info!(cf = cf_name, max_rows, "Too many rows to recount; keeping the stored counter");
+                continue;
+            };
+            let before = self.get_stat(key)?;
+            self.put_cf(cf::NODE_STATE, key, &rows.to_be_bytes())?;
+            if before != rows {
+                tracing::info!(cf = cf_name, before, after = rows, "Row counter corrected");
+            }
+        }
+        Ok(())
+    }
+
+    /// Rebuild the message counters by scanning existing data. Users and
+    /// channels: [`Self::recount_users_and_channels_at_start`].
     /// Called once on startup when counters are zero but data exists.
     pub fn rebuild_stat_counters(&self) -> Result<()> {
         use tracing::info;
@@ -3794,48 +3862,10 @@ impl Storage {
             )?;
         }
 
-        // Count users
-        let user_cf = self.db.cf_handle(cf::USERS)
-            .context("USERS cf not found")?;
-        let mut user_count = 0u64;
-        let mut iter = self.db.raw_iterator_cf(&user_cf);
-        iter.seek_to_first();
-        while iter.valid() {
-            user_count += 1;
-            iter.next();
-        }
-        if user_count > 0 {
-            self.put_cf(
-                cf::NODE_STATE,
-                super::schema::state_keys::TOTAL_USERS,
-                &user_count.to_be_bytes(),
-            )?;
-        }
-
-        // Count channels
-        let ch_cf = self.db.cf_handle(cf::CHANNELS)
-            .context("CHANNELS cf not found")?;
-        let mut ch_count = 0u64;
-        let mut iter = self.db.raw_iterator_cf(&ch_cf);
-        iter.seek_to_first();
-        while iter.valid() {
-            ch_count += 1;
-            iter.next();
-        }
-        if ch_count > 0 {
-            self.put_cf(
-                cf::NODE_STATE,
-                super::schema::state_keys::TOTAL_CHANNELS,
-                &ch_count.to_be_bytes(),
-            )?;
-        }
-
         info!(
             messages = msg_count,
             news_messages = news_count,
             channel_messages = ch_msg_count,
-            users = user_count,
-            channels = ch_count,
             "Stat counters rebuilt from existing data"
         );
 
@@ -7340,6 +7370,54 @@ mod tombstone_channel_tests {
     fn non_deleted_channel_has_no_captured_members() {
         let (s, _d) = db();
         assert_eq!(s.deleted_channel_members(999).unwrap(), Vec::<String>::new());
+    }
+
+    // l2-node 0.158.2: below the limit, the counters end at the number of rows.
+    #[test]
+    fn recount_repairs_low_high_and_negative_counters() {
+        use crate::storage::schema::state_keys::{TOTAL_CHANNELS, TOTAL_USERS};
+        let (s, _d) = db();
+        for id in [1u64, 2] {
+            s.put_cf(cf::CHANNELS, &id.to_be_bytes(), b"{}").unwrap();
+        }
+        s.put_cf(cf::USERS, b"klv1a", b"{}").unwrap();
+
+        // Too low (the crybot case) and too high.
+        s.put_cf(cf::NODE_STATE, TOTAL_CHANNELS, &0u64.to_be_bytes()).unwrap();
+        s.put_cf(cf::NODE_STATE, TOTAL_USERS, &9u64.to_be_bytes()).unwrap();
+        s.recount_users_and_channels_at_start().unwrap();
+        assert_eq!(s.get_stat(TOTAL_CHANNELS).unwrap(), 2);
+        assert_eq!(s.get_stat(TOTAL_USERS).unwrap(), 1);
+
+        // No rows and a negative total, which also reads as 0: the recount
+        // must still reset it, or the next channel is not counted.
+        for id in [1u64, 2] {
+            s.delete_cf(cf::CHANNELS, &id.to_be_bytes()).unwrap();
+        }
+        s.put_cf(cf::NODE_STATE, TOTAL_CHANNELS, &(-3i64).to_be_bytes()).unwrap();
+        assert_eq!(s.get_stat(TOTAL_CHANNELS).unwrap(), 0);
+        s.recount_users_and_channels_at_start().unwrap();
+        s.increment_stat(TOTAL_CHANNELS).unwrap();
+        assert_eq!(s.get_stat(TOTAL_CHANNELS).unwrap(), 1);
+    }
+
+    // A table above the limit keeps its counter; one exactly at it is counted.
+    #[test]
+    fn recount_keeps_the_counter_of_a_table_above_the_limit() {
+        use crate::storage::schema::state_keys::{TOTAL_CHANNELS, TOTAL_USERS};
+        let (s, _d) = db();
+        for user in [b"klv1a", b"klv1b", b"klv1c"] {
+            s.put_cf(cf::USERS, user, b"{}").unwrap();
+        }
+        for id in [1u64, 2] {
+            s.put_cf(cf::CHANNELS, &id.to_be_bytes(), b"{}").unwrap();
+        }
+        s.put_cf(cf::NODE_STATE, TOTAL_USERS, &7u64.to_be_bytes()).unwrap();
+        s.recount_up_to(2).unwrap();
+        assert_eq!(s.get_stat(TOTAL_USERS).unwrap(), 7);
+        assert_eq!(s.get_stat(TOTAL_CHANNELS).unwrap(), 2);
+        s.recount_users_and_channels().unwrap();
+        assert_eq!(s.get_stat(TOTAL_USERS).unwrap(), 3);
     }
 
     /// Code Audit follow-up: `TOTAL_CHANNELS` must only be decremented for a

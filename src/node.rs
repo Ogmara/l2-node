@@ -1877,6 +1877,13 @@ impl Node {
             }
         }
 
+        // The user and channel counters are recounted at every start (up to a
+        // row limit), so a wrong value, e.g. from a snapshot import before
+        // 0.158.2, repairs itself.
+        if let Err(e) = storage.recount_users_and_channels_at_start() {
+            warn!(error = %e, "Failed to recount users and channels");
+        }
+
         // Normalize channel_type values from string to u8 (one-time migration)
         let ct_normalized = storage.get_stat(state_keys::CHANNEL_TYPE_NORMALIZED)? > 0;
         if !ct_normalized {

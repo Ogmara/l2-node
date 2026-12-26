@@ -5,6 +5,18 @@ All notable changes to the Ogmara L2 node will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.158.2] - 2026-12-26
+
+### Fixed
+
+- **The channel counter showed 0 after a snapshot import over existing data.**
+  Channels the node already had were left out of the count, and users missing
+  from the snapshot were too. The dashboard, `/api/v1/network/stats` and the
+  node's own user count in `/api/v1/network/nodes` showed too few; the channels
+  and users themselves were always there. Both counters now come from the stored
+  rows after an import, and are recounted at every start (tables of up to
+  200,000 rows), which repairs nodes that show a wrong number today.
+
 ## [0.158.1] - 2026-12-24
 
 Upgrade straight to this version; it contains everything in 0.158.0.
