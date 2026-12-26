@@ -5,6 +5,17 @@ All notable changes to the Ogmara L2 node will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.160.0] - 2026-12-26
+
+### Fixed
+
+- **Someone who joined a channel before linking the device to the wallet never became a member.**
+  The join was stored under the device address and stayed there after the link, so nobody passed
+  the channel key to the wallet, and clients showed a member whose device "needs an app update".
+  The node now moves such memberships in public and broadcast channels to the wallet: shortly after
+  a link, at the start and once an hour, which also repairs the existing ones. A wallet that is
+  already a member, or that left, was kicked or was banned since, only loses the leftover entry.
+
 ## [0.159.0] - 2026-12-26
 
 ### Changed

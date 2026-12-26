@@ -5,6 +5,7 @@
 pub mod anchored_state;
 pub mod channel_lifecycle;
 pub mod channel_purge;
+pub mod device_members;
 pub mod identity;
 pub mod key_commits;
 pub mod link_evidence;

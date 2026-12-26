@@ -460,7 +460,7 @@ impl NotificationEngine {
     /// every node. Skipped for channels that need no key cover — i.e. PRIVATE (2)
     /// or `encryption_enabled` PUBLIC/READ-PUBLIC (P4) channels both need it;
     /// plain unencrypted public channels don't.
-    fn broadcast_channel_membership_change(&self, channel_id: u64, action: &str, member: &str) {
+    pub(crate) fn broadcast_channel_membership_change(&self, channel_id: u64, action: &str, member: &str) {
         // Gate on KNOWN-needs-cover (not "not known public") so a channel learned
         // via gossip before its CHANNELS metadata arrives doesn't get a spurious
         // member-targeted push.

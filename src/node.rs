@@ -1713,6 +1713,63 @@ fn reap_channel_member_removal_claims(storage: &Storage, pending_retention_hours
     }
 }
 
+/// How often the node looks whether a device was newly linked.
+const DEVICE_MEMBERSHIP_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+/// Full pass without a new link.
+const DEVICE_MEMBERSHIP_FULL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// One full pass of `Storage::settle_device_memberships`. Announces every
+/// wallet that became a member as a join, so that members' apps pass it the
+/// channel key. An error ends the pass (`false`); the next one starts over.
+async fn settle_device_memberships(state: &std::sync::Arc<crate::api::state::AppState>) -> bool {
+    let mut cursor = Vec::new();
+    let (mut moved, mut dropped, mut complete) = (0usize, 0usize, false);
+    loop {
+        let storage = state.storage.clone();
+        let page = tokio::task::spawn_blocking(move || {
+            storage.settle_device_memberships(&cursor, crate::storage::device_members::SETTLE_PAGE)
+        })
+        .await;
+        let page = match page {
+            Ok(Ok(p)) => p,
+            Ok(Err(e)) => {
+                warn!(error = %e, "device memberships: pass stopped");
+                break;
+            }
+            Err(e) => {
+                warn!(error = %e, "device memberships: pass failed");
+                break;
+            }
+        };
+        moved += page.joined.len();
+        dropped += page.dropped.len();
+        if let Some(engine) = &state.notification_engine {
+            for channel_id in &page.dropped {
+                engine.channel_bots_invalidate(*channel_id).await;
+            }
+            for (i, (channel_id, wallet)) in page.joined.iter().enumerate() {
+                // Never a burst that overruns the WebSocket queues.
+                if i % 50 == 49 {
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                }
+                engine.channel_bots_invalidate(*channel_id).await;
+                engine.broadcast_channel_membership_change(*channel_id, "join", wallet);
+            }
+        }
+        match page.next {
+            Some(next) => cursor = next,
+            None => {
+                complete = true;
+                break;
+            }
+        }
+    }
+    if moved + dropped > 0 {
+        info!(moved, dropped, "settled channel memberships of newly linked devices");
+    }
+    complete
+}
+
 /// Spawns `fut`, plus a lightweight second task that awaits its completion
 /// purely to surface a genuine panic through structured logging (audit
 /// final pre-mainnet W17). tokio's default panic hook only prints to raw
@@ -3685,6 +3742,38 @@ impl Node {
                         }
                     }
                     _ = cleanup_shutdown_rx.recv() => break,
+                }
+            }
+        });
+
+        // Memberships of devices that joined a channel before they were linked
+        // to their wallet (l2-node 0.160.0, `storage::device_members`): at the
+        // start, soon after a new link, and hourly for links written past the
+        // resolver (snapshot import).
+        let settle_state = app_state.clone();
+        let mut settle_shutdown_rx = self.shutdown_rx();
+        spawn_supervised("device_membership_settle", async move {
+            let mut interval = tokio::time::interval(DEVICE_MEMBERSHIP_CHECK_INTERVAL);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut last_pass: Option<std::time::Instant> = None;
+            // True until a pass went through; a failed one is tried again.
+            let mut pending = true;
+            // Linking devices steadily must not keep the node scanning: at most
+            // about 5 % of the time goes into passes, however long one takes.
+            let mut not_before = std::time::Instant::now();
+            loop {
+                tokio::select! {
+                    _ = interval.tick() => {
+                        pending |= settle_state.identity.take_new_links()
+                            || last_pass.is_some_and(|t| t.elapsed() >= DEVICE_MEMBERSHIP_FULL_INTERVAL);
+                        let started = std::time::Instant::now();
+                        if pending && started >= not_before {
+                            pending = !settle_device_memberships(&settle_state).await;
+                            last_pass = Some(std::time::Instant::now());
+                            not_before = std::time::Instant::now() + started.elapsed() * 20;
+                        }
+                    }
+                    _ = settle_shutdown_rx.recv() => break,
                 }
             }
         });

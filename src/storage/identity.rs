@@ -40,6 +40,8 @@ pub struct IdentityResolver {
     cache: std::sync::Arc<DashMap<String, String>>,
     /// See [`Self::lock_writes`]. Shared by every clone, like the cache.
     write_lock: std::sync::Arc<std::sync::Mutex<()>>,
+    /// See [`Self::take_new_links`]. Shared by every clone.
+    new_links: std::sync::Arc<std::sync::atomic::AtomicBool>,
     storage: Storage,
 }
 
@@ -58,6 +60,7 @@ impl IdentityResolver {
         Self {
             cache: std::sync::Arc::new(DashMap::new()),
             write_lock: Default::default(),
+            new_links: Default::default(),
             storage,
         }
     }
@@ -147,9 +150,9 @@ impl IdentityResolver {
         // Resolve directly against storage (not the cache) to avoid
         // racing with concurrent revocations that may have just
         // invalidated a cached entry.
-        if let Some(existing_wallet) =
-            self.storage.resolve_wallet(&claim.device_address)?
-        {
+        let existing = self.storage.resolve_wallet(&claim.device_address)?;
+        let is_new = existing.is_none();
+        if let Some(existing_wallet) = existing {
             if existing_wallet != claim.wallet_address {
                 anyhow::bail!(
                     "device {} is already mapped to wallet {}; refuse to \
@@ -162,6 +165,9 @@ impl IdentityResolver {
             }
         }
         self.storage.register_device(claim)?;
+        if is_new {
+            self.new_links.store(true, std::sync::atomic::Ordering::Release);
+        }
         // Update cache — always insert for existing keys (update), but respect
         // MAX_CACHE_ENTRIES for new entries to bound memory growth.
         if self.cache.contains_key(&claim.device_address)
@@ -173,6 +179,13 @@ impl IdentityResolver {
             );
         }
         Ok(())
+    }
+
+    /// Whether a device was linked to a wallet since the last call. Such a
+    /// device may have joined channels under its own address before
+    /// (`Storage::settle_device_memberships`).
+    pub fn take_new_links(&self) -> bool {
+        self.new_links.swap(false, std::sync::atomic::Ordering::AcqRel)
     }
 
     /// Revoke a device registration and invalidate the cache. `revoked_at` is
