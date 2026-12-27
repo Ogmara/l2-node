@@ -1521,6 +1521,12 @@ pub mod role_watermark_kind {
     /// `moderator_removed`: a `ChannelRemoveModerator` demoted the address
     /// (kills its older grants, protocol §3.9.1 rule 8).
     pub const MODERATOR_REMOVED: u8 = 0x02;
+    /// `unbanned`: a `ChannelUnban` of the address (l2-node 0.162.0). Older
+    /// bans of it that arrive later are not stored, and older bans of a
+    /// wallet's linked devices no longer count for the wallet.
+    pub const UNBANNED: u8 = 0x03;
+    /// `unmuted`: the same for a `ChannelUnmute`.
+    pub const UNMUTED: u8 = 0x04;
 }
 
 /// Encode a `CHANNEL_MEMBERSHIP_INDEX` key: (channel_id_be8, address).

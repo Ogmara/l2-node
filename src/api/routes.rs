@@ -6714,8 +6714,7 @@ pub async fn mute_user(
 /// DELETE /api/v1/channels/:channel_id/mute/:address — unmute user (authenticated)
 ///
 /// Audit W30: `ChannelUnmute` (new) reverses `ChannelMute` — see the
-/// `remove_channel_mute` doc comment in `storage/rocks.rs` and the apply
-/// arm in `messages/router.rs` for why this closes the finding (a
+/// apply arm in `messages/router.rs` for why this closes the finding (a
 /// permanent mute, `duration_secs: 0`, was previously irrevocable).
 pub async fn unmute_user(
     Extension(state): Extension<Arc<AppState>>,

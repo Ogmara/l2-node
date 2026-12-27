@@ -12,6 +12,15 @@
 //! the link can reach a node, so it needs no migration of its own. The node
 //! runs it at the start, shortly after a new link, and once an hour
 //! (`node.rs`, `device_membership_settle`).
+//!
+//! A ban or mute of a device address counts for the wallet as long as the
+//! device is linked to it (l2-node 0.162.0): the row stays where it is and is
+//! looked up through the link ([`Storage::moderated_through_device`]), so
+//! neither the link nor its removal lifts it from the device, and every node
+//! ends up the same whatever arrived first. An unban or unmute of the wallet
+//! also ends the older ones of its devices (`UNBANNED` / `UNMUTED` watermark).
+//! [`Storage::settle_device_bans`] takes a wallet out of a channel its device
+//! is banned from; it runs before the memberships.
 
 use anyhow::{Context, Result};
 use rocksdb::WriteBatch;
@@ -34,6 +43,65 @@ pub struct SettledMemberships {
     pub next: Option<Vec<u8>>,
 }
 
+/// The two kinds of moderation rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModerationRow {
+    Ban,
+    Mute,
+}
+
+impl ModerationRow {
+    fn cf(self) -> &'static str {
+        match self {
+            Self::Ban => cf::CHANNEL_BANS,
+            Self::Mute => cf::CHANNEL_MUTES,
+        }
+    }
+
+    fn key(self, channel_id: u64, address: &str) -> Vec<u8> {
+        match self {
+            Self::Ban => schema::encode_channel_ban_key(channel_id, address),
+            Self::Mute => schema::encode_channel_mute_key(channel_id, address),
+        }
+    }
+
+    /// The watermark an unban / unmute raises.
+    fn lifted(self) -> u8 {
+        match self {
+            Self::Ban => schema::role_watermark_kind::UNBANNED,
+            Self::Mute => schema::role_watermark_kind::UNMUTED,
+        }
+    }
+
+    /// When the row was made, in ms (0 when unreadable).
+    fn made_at(self, row: &[u8]) -> u64 {
+        let v: serde_json::Value = serde_json::from_slice(row).unwrap_or_default();
+        let field = match self {
+            Self::Ban => "banned_at",
+            Self::Mute => "muted_at",
+        };
+        v.get(field).and_then(|t| t.as_u64()).unwrap_or(0)
+    }
+
+    /// Whether the row still counts. An unreadable one does, as it always did.
+    fn active(self, row: &[u8]) -> bool {
+        let v: serde_json::Value = serde_json::from_slice(row).unwrap_or_default();
+        match v.get("duration_secs").and_then(|d| d.as_u64()).unwrap_or(0) {
+            0 => true,
+            secs => crate::util::now_ms().saturating_sub(self.made_at(row)) / 1000 < secs,
+        }
+    }
+}
+
+/// One page of [`Storage::settle_device_bans`].
+#[derive(Debug, Default)]
+pub struct SettledBans {
+    /// `(channel_id, wallet)` for every wallet taken out of a channel.
+    pub removed: Vec<(u64, String)>,
+    /// Where the next page starts; `None` after the last one.
+    pub next: Option<Vec<u8>>,
+}
+
 /// What happened to one device row.
 enum Settled {
     Kept,
@@ -42,6 +110,128 @@ enum Settled {
 }
 
 impl Storage {
+    /// Is `address` banned / muted in the channel: under its own address, or
+    /// through a device linked to it? An expired own row is deleted.
+    pub(super) fn is_moderated(&self, kind: ModerationRow, channel_id: u64, address: &str) -> Result<bool> {
+        let key = kind.key(channel_id, address);
+        if let Some(row) = self.get_cf(kind.cf(), &key)? {
+            if kind.active(&row) {
+                return Ok(true);
+            }
+            let _ = self.delete_cf(kind.cf(), &key);
+        }
+        self.moderated_through_device(kind, channel_id, address)
+    }
+
+    /// Does the ban / mute of a device linked to `wallet` count for it? Not
+    /// for the channel's creator, and not when the wallet was unbanned since.
+    fn moderated_through_device(&self, kind: ModerationRow, channel_id: u64, wallet: &str) -> Result<bool> {
+        // Asked for every message: nearly always there is no such row at all.
+        if crate::crypto::is_device_address(wallet)
+            || self.prefix_iter_cf(kind.cf(), &kind.key(channel_id, "ogd1"), 1)?.is_empty()
+        {
+            return Ok(false);
+        }
+        let lifted = self.channel_role_watermark(channel_id, kind.lifted(), wallet)?;
+        for d in self.list_devices(wallet)? {
+            let key = kind.key(channel_id, &d.device_address);
+            let Some(row) = self.get_cf(kind.cf(), &key)? else { continue };
+            if !kind.active(&row) {
+                let _ = self.delete_cf(kind.cf(), &key);
+                continue;
+            }
+            if lifted.is_none_or(|t| t < kind.made_at(&row))
+                && self.resolve_wallet(&d.device_address)?.as_deref() == Some(wallet)
+            {
+                return Ok(!self.is_creator(channel_id, wallet)?);
+            }
+        }
+        Ok(false)
+    }
+
+    fn is_creator(&self, channel_id: u64, address: &str) -> Result<bool> {
+        let row = self.get_cf(cf::CHANNELS, &channel_id.to_be_bytes())?.unwrap_or_default();
+        let meta: serde_json::Value = serde_json::from_slice(&row).unwrap_or_default();
+        Ok(meta.get("creator").and_then(|v| v.as_str()) == Some(address))
+    }
+
+    /// Store a ban or mute of `target`, unless a newer one or an unban /
+    /// unmute of the same address made since is known already: the messages can
+    /// arrive in any order.
+    pub fn put_channel_moderation(&self, kind: ModerationRow, channel_id: u64, target: &str, row: &[u8]) -> Result<()> {
+        self.with_channel_membership_lock(|| {
+            let (key, at) = (kind.key(channel_id, target), kind.made_at(row));
+            let lifted = self.channel_role_watermark(channel_id, kind.lifted(), target)?;
+            if lifted.is_some_and(|t| t >= at) || self.get_cf(kind.cf(), &key)?.is_some_and(|held| kind.made_at(&held) > at) {
+                return Ok(());
+            }
+            self.put_cf(kind.cf(), &key, row)
+        })
+    }
+
+    /// An unban or unmute of `target` made at `at`. One of a wallet also ends
+    /// the older ones of its devices for it, whether their links are known
+    /// here yet or not; one of a device ends only that device's.
+    pub fn lift_channel_moderation(&self, kind: ModerationRow, channel_id: u64, target: &str, at: u64) -> Result<()> {
+        self.with_channel_membership_lock(|| {
+            self.raise_channel_role_watermark_locked(channel_id, kind.lifted(), target, at)?;
+            let key = kind.key(channel_id, target);
+            match self.get_cf(kind.cf(), &key)? {
+                Some(held) if kind.made_at(&held) <= at => self.delete_cf(kind.cf(), &key),
+                _ => Ok(()),
+            }
+        })
+    }
+
+    /// One page of device addresses in `CHANNEL_BANS`: see [`Self::settle_device_ban`].
+    pub fn settle_device_bans(&self, cursor: &[u8], limit: usize) -> Result<SettledBans> {
+        let rows = self.prefix_iter_cf_after(cf::CHANNEL_BANS, cursor, &[], limit)?;
+        let mut out = SettledBans::default();
+        if rows.len() == limit {
+            out.next = rows.last().map(|(k, _)| k.clone());
+        }
+        for (key, _) in &rows {
+            let Some((id, addr)) = key.split_first_chunk::<8>() else { continue };
+            let Ok(device) = std::str::from_utf8(addr) else { continue };
+            let channel_id = u64::from_be_bytes(*id);
+            // One bad row must not keep the others from being settled.
+            match self.settle_device_ban(channel_id, device) {
+                Ok(Some(wallet)) => out.removed.push((channel_id, wallet)),
+                Ok(None) => {}
+                Err(e) => tracing::warn!(channel_id, %device, error = %e, "device ban not settled"),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Take the wallet `device` is linked to out of a channel the device is
+    /// banned from, as a ban of the wallet does (the ban itself counts without
+    /// this). Returns the wallet if it was a member.
+    pub fn settle_device_ban(&self, channel_id: u64, device: &str) -> Result<Option<String>> {
+        // Cheap exits before the lock.
+        if !crate::crypto::is_device_address(device) || self.resolve_wallet(device)?.is_none() {
+            return Ok(None);
+        }
+        self.with_channel_membership_lock(|| {
+            let Some(wallet) = self.resolve_wallet(device)?.filter(|w| w != device) else { return Ok(None) };
+            let Some(row) = self.get_cf(cf::CHANNEL_BANS, &schema::encode_channel_ban_key(channel_id, device))? else {
+                return Ok(None);
+            };
+            if !self.moderated_through_device(ModerationRow::Ban, channel_id, &wallet)? {
+                return Ok(None);
+            }
+            let banned_at = ModerationRow::Ban.made_at(&row).min(crate::util::now_ms());
+            self.raise_channel_role_watermark_locked(channel_id, schema::role_watermark_kind::REMOVED, &wallet, banned_at)?;
+            // The ban of the device raised a private channel's key floor
+            // already; another raise is due only if somebody leaves now.
+            if !self.exists_cf(cf::CHANNEL_MEMBERS, &schema::encode_channel_member_key(channel_id, &wallet))? {
+                return Ok(None);
+            }
+            self.remove_channel_member_and_raise_epoch_floor_locked(channel_id, &wallet)?;
+            Ok(Some(wallet))
+        })
+    }
+
     /// Settle the device rows in one page of `CHANNEL_MEMBERS`, starting after
     /// `cursor` (empty = from the beginning).
     ///
@@ -243,5 +433,117 @@ mod tests {
             }
         }
         assert_eq!(joined, 1);
+    }
+
+    fn row(s: &Storage, kind: ModerationRow, a: &str, at: u64, secs: u64) {
+        let v = serde_json::json!({"banned_at": at, "muted_at": at, "duration_secs": secs, "reason": "x"});
+        s.put_cf(kind.cf(), &kind.key(CID, a), &serde_json::to_vec(&v).unwrap()).unwrap();
+    }
+    fn hit(s: &Storage, kind: ModerationRow, a: &str) -> bool {
+        s.is_moderated(kind, CID, a).unwrap()
+    }
+    const BOTH: [ModerationRow; 2] = [ModerationRow::Ban, ModerationRow::Mute];
+
+    #[test]
+    fn a_ban_of_a_device_counts_for_its_wallet_while_it_is_linked() {
+        for kind in BOTH {
+            let (s, _d) = setup(0);
+            row(&s, kind, D, 150, 0);
+            assert!(hit(&s, kind, D) && !hit(&s, kind, W), "not linked yet");
+            link(&s);
+            assert!(hit(&s, kind, D) && hit(&s, kind, W) && !hit(&s, kind, "klv1other"));
+            // Unlinking frees the wallet, never the device.
+            s.revoke_device(D, W, 300).unwrap();
+            assert!(hit(&s, kind, D) && !hit(&s, kind, W));
+        }
+    }
+
+    #[test]
+    fn an_unban_of_the_wallet_or_the_device_ends_it_in_any_order() {
+        for kind in BOTH {
+            // Before the link is known (a fresh node), or after.
+            for early in [true, false] {
+                let (s, _d) = setup(0);
+                row(&s, kind, D, 150, 0);
+                if !early {
+                    link(&s);
+                }
+                s.lift_channel_moderation(kind, CID, W, 160).unwrap();
+                if early {
+                    link(&s);
+                }
+                assert!(!hit(&s, kind, W), "{kind:?} {early}");
+                // A newer one counts again; the device's own unban ends it.
+                row(&s, kind, D, 170, 0);
+                assert!(hit(&s, kind, W));
+                s.lift_channel_moderation(kind, CID, D, 180).unwrap();
+                assert!(!hit(&s, kind, D) && !hit(&s, kind, W));
+            }
+            // The wallet's own ban is not lifted by an unban of its device.
+            let (s, _d) = setup(0);
+            link(&s);
+            row(&s, kind, W, 150, 0);
+            s.lift_channel_moderation(kind, CID, D, 160).unwrap();
+            assert!(hit(&s, kind, W));
+        }
+    }
+
+    #[test]
+    fn a_ban_that_arrives_late_does_not_undo_a_newer_unban_or_ban() {
+        for kind in BOTH {
+            for a in [D, W] {
+                let (s, _d) = setup(0);
+                link(&s);
+                let put = |at: u64, secs: u64| {
+                    let v = serde_json::json!({"banned_at": at, "muted_at": at, "duration_secs": secs});
+                    s.put_channel_moderation(kind, CID, a, &serde_json::to_vec(&v).unwrap()).unwrap();
+                };
+                s.lift_channel_moderation(kind, CID, a, 160).unwrap();
+                put(150, 0);
+                assert!(!hit(&s, kind, a) && !hit(&s, kind, W), "{kind:?} {a}");
+                put(170, 0);
+                // Neither an older, expired ban nor an older unban touches it.
+                put(165, 1);
+                s.lift_channel_moderation(kind, CID, a, 168).unwrap();
+                assert!(hit(&s, kind, a) && hit(&s, kind, W));
+            }
+        }
+    }
+
+    #[test]
+    fn an_expired_ban_and_the_channels_creator() {
+        for kind in BOTH {
+            let (s, _d) = setup(0);
+            link(&s);
+            row(&s, kind, D, 1_000, 5);
+            row(&s, kind, W, 1_000, 5);
+            assert!(!hit(&s, kind, W) && !hit(&s, kind, D));
+            // The wallet's own expired one does not hide its device's.
+            row(&s, kind, W, 1_000, 5);
+            row(&s, kind, D, crate::util::now_ms(), 500);
+            assert!(hit(&s, kind, W));
+            let meta = serde_json::json!({"channel_id": CID, "channel_type": 0, "creator": W, "member_count": 1});
+            s.put_cf(cf::CHANNELS, &CID.to_be_bytes(), &serde_json::to_vec(&meta).unwrap()).unwrap();
+            assert!(!hit(&s, kind, W), "a creator can be neither banned nor muted");
+        }
+    }
+
+    #[test]
+    fn a_banned_devices_wallet_leaves_the_channel_and_does_not_join() {
+        let (s, _d) = setup(0);
+        row(&s, ModerationRow::Ban, D, 150, 0);
+        assert!(s.add_channel_member(CID, W, 100, "member").unwrap());
+        assert!(s.settle_device_bans(&[], 10).unwrap().removed.is_empty(), "not linked yet");
+        link(&s);
+        assert_eq!(s.settle_device_bans(&[], 10).unwrap().removed, vec![(CID, W.to_string())]);
+        assert!(!has(&s, W));
+        assert!(s.settle_device_bans(&[], 10).unwrap().removed.is_empty(), "idempotent");
+        assert!(settle(&s).joined.is_empty(), "the device's own join is not handed on");
+        assert!(!has(&s, W) && !has(&s, D));
+        // Unbanned since: a later join stays.
+        s.lift_channel_moderation(ModerationRow::Ban, CID, W, 160).unwrap();
+        assert!(s.add_channel_member(CID, W, 170, "member").unwrap());
+        assert!(s.settle_device_bans(&[], 10).unwrap().removed.is_empty());
+        assert!(has(&s, W));
     }
 }

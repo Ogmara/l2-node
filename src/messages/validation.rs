@@ -960,12 +960,22 @@ pub fn validate_channel_remove_moderator(p: &ChannelRemoveModeratorPayload) -> R
     Ok(())
 }
 
+/// Whom a kick, ban or mute (and its reversal) may name: a wallet, or the
+/// device address somebody writes under who never linked it (l2-node 0.162.0;
+/// before that nobody could act against such a member).
+fn is_moderation_target(address: &str) -> bool {
+    is_bounded_klever_address(address)
+        || (crate::crypto::is_device_address(address)
+            && address.len() <= MAX_KLEVER_ADDRESS_LEN
+            && crate::crypto::address_to_pubkey_bytes(address).is_ok())
+}
+
 /// Validate a channel kick payload.
 pub fn validate_channel_kick(p: &ChannelKickPayload) -> Result<(), ValidationError> {
     if p.channel_id == 0 {
         return Err(ValidationError("channel_id must be > 0".into()));
     }
-    if p.target_user.is_empty() || !p.target_user.starts_with("klv1") {
+    if !is_moderation_target(&p.target_user) {
         return Err(ValidationError("target_user must be a valid Klever address".into()));
     }
     if let Some(ref reason) = p.reason {
@@ -981,7 +991,7 @@ pub fn validate_channel_ban(p: &ChannelBanPayload) -> Result<(), ValidationError
     if p.channel_id == 0 {
         return Err(ValidationError("channel_id must be > 0".into()));
     }
-    if p.target_user.is_empty() || !p.target_user.starts_with("klv1") {
+    if !is_moderation_target(&p.target_user) {
         return Err(ValidationError("target_user must be a valid Klever address".into()));
     }
     // Ban reason is required per spec section 2.6
@@ -1003,7 +1013,7 @@ pub fn validate_channel_unban(p: &ChannelUnbanPayload) -> Result<(), ValidationE
     if p.channel_id == 0 {
         return Err(ValidationError("channel_id must be > 0".into()));
     }
-    if p.target_user.is_empty() || !p.target_user.starts_with("klv1") {
+    if !is_moderation_target(&p.target_user) {
         return Err(ValidationError("target_user must be a valid Klever address".into()));
     }
     Ok(())
@@ -1174,7 +1184,7 @@ pub fn validate_channel_mute(p: &ChannelMutePayload) -> Result<(), ValidationErr
     if p.channel_id == 0 {
         return Err(ValidationError("channel_id must be > 0".into()));
     }
-    if p.target_user.is_empty() || !p.target_user.starts_with("klv1") {
+    if !is_moderation_target(&p.target_user) {
         return Err(ValidationError(
             "target_user must be a valid Klever address".into(),
         ));
@@ -1199,7 +1209,7 @@ pub fn validate_channel_unmute(p: &ChannelUnmutePayload) -> Result<(), Validatio
     if p.channel_id == 0 {
         return Err(ValidationError("channel_id must be > 0".into()));
     }
-    if p.target_user.is_empty() || !p.target_user.starts_with("klv1") {
+    if !is_moderation_target(&p.target_user) {
         return Err(ValidationError(
             "target_user must be a valid Klever address".into(),
         ));

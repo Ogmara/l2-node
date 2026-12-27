@@ -1565,6 +1565,12 @@ impl Storage {
             .channel_membership_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.raise_channel_role_watermark_locked(channel_id, kind, address, ts)
+    }
+
+    /// Body of [`Self::raise_channel_role_watermark`]; the caller holds
+    /// `channel_membership_lock`.
+    pub(super) fn raise_channel_role_watermark_locked(&self, channel_id: u64, kind: u8, address: &str, ts: u64) -> Result<()> {
         if let Some(existing) = self.channel_role_watermark(channel_id, kind, address)? {
             if existing >= ts {
                 return Ok(());
@@ -2067,7 +2073,7 @@ impl Storage {
     /// method (which would deadlock on the non-reentrant `std::sync::Mutex`).
     /// Never call this directly except from inside a block that already
     /// holds `channel_membership_lock`.
-    fn remove_channel_member_and_raise_epoch_floor_locked(
+    pub(super) fn remove_channel_member_and_raise_epoch_floor_locked(
         &self,
         channel_id: u64,
         address: &str,
@@ -3322,35 +3328,10 @@ impl Storage {
         self.exists_cf(cf::CHANNEL_MODERATORS, &key)
     }
 
-    /// Check if a user is banned from a channel, respecting ban expiration.
+    /// Check if a user is banned from a channel, respecting ban expiration. A
+    /// ban of a device linked to the wallet counts (`storage::device_members`).
     pub fn is_channel_banned(&self, channel_id: u64, address: &str) -> Result<bool> {
-        let key = super::schema::encode_channel_ban_key(channel_id, address);
-        match self.get_cf(cf::CHANNEL_BANS, &key)? {
-            Some(data) => {
-                if let Ok(record) = serde_json::from_slice::<serde_json::Value>(&data) {
-                    let duration = record.get("duration_secs")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0);
-                    if duration > 0 {
-                        let banned_at = record.get("banned_at")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(0);
-                        let now_ms = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_millis() as u64;
-                        let elapsed_secs = now_ms.saturating_sub(banned_at) / 1000;
-                        if elapsed_secs >= duration {
-                            // Ban expired — clean up
-                            let _ = self.delete_cf(cf::CHANNEL_BANS, &key);
-                            return Ok(false);
-                        }
-                    }
-                }
-                Ok(true) // permanent ban or not yet expired
-            }
-            None => Ok(false),
-        }
+        self.is_moderated(super::device_members::ModerationRow::Ban, channel_id, address)
     }
 
     /// Get pinned message count for a channel.
@@ -6041,57 +6022,22 @@ impl Storage {
         reason: &str,
         muted_at: u64,
     ) -> Result<()> {
-        use super::schema;
-        let key = schema::encode_channel_mute_key(channel_id, target);
         let value = serde_json::to_vec(&serde_json::json!({
             "muted_by": muted_by,
             "duration_secs": duration_secs,
             "reason": reason,
             "muted_at": muted_at,
         }))?;
-        self.put_cf(cf::CHANNEL_MUTES, &key, &value)
+        self.put_channel_moderation(super::device_members::ModerationRow::Mute, channel_id, target, &value)
     }
 
     /// Check if a user is muted in a channel, handling expiration.
     ///
     /// Returns `true` for permanent mutes (duration_secs == 0) or mutes that
     /// haven't expired yet. Expired mutes are cleaned up automatically.
+    /// A mute of a device linked to the wallet counts (`storage::device_members`).
     pub fn is_channel_muted(&self, channel_id: u64, address: &str) -> Result<bool> {
-        use super::schema;
-        let key = schema::encode_channel_mute_key(channel_id, address);
-        match self.get_cf(cf::CHANNEL_MUTES, &key)? {
-            Some(data) => {
-                if let Ok(record) = serde_json::from_slice::<serde_json::Value>(&data) {
-                    let duration = record.get("duration_secs")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0);
-                    if duration > 0 {
-                        let muted_at = record.get("muted_at")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(0);
-                        let now_ms = SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_millis() as u64;
-                        let elapsed_secs = now_ms.saturating_sub(muted_at) / 1000;
-                        if elapsed_secs >= duration {
-                            // Mute expired — clean up
-                            let _ = self.delete_cf(cf::CHANNEL_MUTES, &key);
-                            return Ok(false);
-                        }
-                    }
-                }
-                Ok(true) // permanent mute or not yet expired
-            }
-            None => Ok(false),
-        }
-    }
-
-    /// Remove a channel mute (for unmuting).
-    pub fn remove_channel_mute(&self, channel_id: u64, address: &str) -> Result<()> {
-        use super::schema;
-        let key = schema::encode_channel_mute_key(channel_id, address);
-        self.delete_cf(cf::CHANNEL_MUTES, &key)
+        self.is_moderated(super::device_members::ModerationRow::Mute, channel_id, address)
     }
 
     // --- Settings Sync ---

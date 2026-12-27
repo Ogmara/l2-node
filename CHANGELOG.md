@@ -5,6 +5,17 @@ All notable changes to the Ogmara L2 node will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.162.0] - 2026-12-27
+
+### Fixed
+
+- **Nobody could act against a member who never linked their device.** Such a member writes under a device address
+  (`ogd1…`), and the node refused every kick, ban and mute that named one. Moderators can now use them all.
+  Nodes before 0.162.0 still refuse these messages, so update every node.
+- **A ban or mute of a device also counts for the wallet it is linked to**, whether the link came before or after.
+  A ban takes the wallet out of the channel. An unban or unmute of the wallet or of the device ends it.
+- **A ban or mute that reached a node after its own unban stayed in force there**, so nodes disagreed. The later message now counts.
+
 ## [0.161.0] - 2026-12-26
 
 ### Security

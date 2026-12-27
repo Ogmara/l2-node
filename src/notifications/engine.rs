@@ -400,7 +400,12 @@ impl NotificationEngine {
                     // picker immediately — the endpoint filters banned/muted bots,
                     // but a cached response predates the ban.
                     self.channel_bots_invalidate(p.channel_id).await;
-                    self.broadcast_channel_membership_change(p.channel_id, action, &p.target_user);
+                    // A ban of a linked device took its wallet out.
+                    let member = match action {
+                        "ban" => self.resolve_member_wallet(&p.target_user),
+                        _ => p.target_user,
+                    };
+                    self.broadcast_channel_membership_change(p.channel_id, action, &member);
                 }
             }
             MessageType::ChannelDelete => {

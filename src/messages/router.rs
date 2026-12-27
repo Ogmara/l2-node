@@ -2792,33 +2792,13 @@ impl MessageRouter {
             None => return Ok(()), // not a channel-scoped message
         };
 
-        let ban_key = schema::encode_channel_ban_key(channel_id, resolved_author);
-        match self.storage.get_cf(schema::cf::CHANNEL_BANS, &ban_key) {
-            Ok(Some(data)) => {
-                // Check if ban has expired
-                if let Ok(record) = serde_json::from_slice::<serde_json::Value>(&data) {
-                    let duration = record.get("duration_secs")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0);
-                    if duration > 0 {
-                        let banned_at = record.get("banned_at")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(0);
-                        let now_ms = SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_millis() as u64;
-                        let elapsed_secs = (now_ms.saturating_sub(banned_at)) / 1000;
-                        if elapsed_secs >= duration {
-                            // Ban expired — clean up and allow
-                            let _ = self.storage.delete_cf(schema::cf::CHANNEL_BANS, &ban_key);
-                            return Ok(());
-                        }
-                    }
-                }
-                Err(format!("user is banned from channel {}", channel_id))
+        match self.storage.is_channel_banned(channel_id, resolved_author) {
+            Ok(true) => Err(format!("user is banned from channel {}", channel_id)),
+            Ok(false) => Ok(()),
+            Err(e) => {
+                tracing::warn!(channel_id, error = %e, "ban check failed; message let through");
+                Ok(())
             }
-            _ => Ok(()),
         }
     }
 
@@ -5739,10 +5719,6 @@ impl MessageRouter {
                     )?;
 
                     // Add to bans
-                    let ban_key = schema::encode_channel_ban_key(
-                        payload.channel_id,
-                        &payload.target_user,
-                    );
                     let record = serde_json::json!({
                         "reason": payload.reason,
                         "duration_secs": payload.duration_secs,
@@ -5751,23 +5727,26 @@ impl MessageRouter {
                     });
                     let record_bytes = serde_json::to_vec(&record)
                         .context("serializing ban record")?;
-                    self.storage.put_cf(
-                        schema::cf::CHANNEL_BANS,
-                        &ban_key,
+                    self.storage.put_channel_moderation(
+                        crate::storage::device_members::ModerationRow::Ban,
+                        payload.channel_id,
+                        &payload.target_user,
                         &record_bytes,
                     )?;
+                    // A linked device: its wallet leaves the channel too.
+                    self.storage.settle_device_ban(payload.channel_id, &payload.target_user)?;
                 }
             }
             MessageType::ChannelUnban => {
                 if let Ok(payload) =
                     rmp_serde::from_slice::<ChannelUnbanPayload>(&envelope.payload)
                 {
-                    let key = schema::encode_channel_ban_key(
+                    self.storage.lift_channel_moderation(
+                        crate::storage::device_members::ModerationRow::Ban,
                         payload.channel_id,
                         &payload.target_user,
-                    );
-                    self.storage
-                        .delete_cf(schema::cf::CHANNEL_BANS, &key)?;
+                        Self::clamp_watermark_ts(envelope.timestamp),
+                    )?;
                 }
             }
             MessageType::ChannelPinMessage => {
@@ -6991,17 +6970,18 @@ impl MessageRouter {
                     )?;
                 }
             }
-            // Reverses ChannelMute (audit W30). `remove_channel_mute` already
-            // existed (RocksDB delete_cf on CHANNEL_MUTES) but had zero
-            // callers — a permanent mute (duration_secs: 0) was literally
-            // irrevocable. Idempotent: deleting an already-absent key is a
-            // no-op, not an error.
+            // Reverses ChannelMute (audit W30). Idempotent: lifting an absent
+            // mute is a no-op, not an error.
             MessageType::ChannelUnmute => {
                 if let Ok(payload) =
                     rmp_serde::from_slice::<ChannelUnmutePayload>(&envelope.payload)
                 {
-                    self.storage
-                        .remove_channel_mute(payload.channel_id, &payload.target_user)?;
+                    self.storage.lift_channel_moderation(
+                        crate::storage::device_members::ModerationRow::Mute,
+                        payload.channel_id,
+                        &payload.target_user,
+                        Self::clamp_watermark_ts(envelope.timestamp),
+                    )?;
                 }
             }
             MessageType::NodeAnnouncement => {
@@ -9976,8 +9956,7 @@ mod channel_mute_unmute_tests {
     fn permanent_mute_is_reversible_via_unmute() {
         // The literal W30 regression: before this fix, `duration_secs: 0`
         // ("permanent", per ChannelMutePayload's own doc comment) had NO
-        // code path back — `remove_channel_mute` existed but had zero
-        // callers. This test fails on pre-fix code (the mute would still
+        // code path back. This test fails on pre-fix code (the mute would still
         // be active after the "unmute" envelope, since ChannelUnmute
         // didn't exist and the envelope would fail to even construct).
         let (r, _dir) = router();
@@ -12926,6 +12905,86 @@ mod private_join_gate_tests {
     fn remove_mod(creator: &W, cid: u64, target: &str, ts: u64) -> Vec<u8> {
         let p = ChannelRemoveModeratorPayload { channel_id: cid, target_user: target.to_string() };
         sign(creator, MessageType::ChannelRemoveModerator, rmp_serde::to_vec_named(&p).unwrap(), ts)
+    }
+
+    /// Somebody who never linked their device writes under its own `ogd1…`
+    /// address: a moderator can act against that address, and it keeps
+    /// counting for the wallet the device is linked to later.
+    #[test]
+    fn a_device_address_can_be_kicked_muted_and_banned() {
+        const PUB: u64 = 7;
+        let (r, _dir) = enforced();
+        let ok = |raw: &[u8]| matches!(r.process_message(raw), RouteResult::Accepted { .. });
+        let refused = |raw: &[u8]| match r.process_message(raw) {
+            RouteResult::Rejected(why) => why,
+            other => panic!("expected Rejected, got {other:?}"),
+        };
+        let c = wallet();
+        let row = serde_json::json!({"channel_id": PUB, "channel_type": 0, "creator": c.addr, "member_count": 0});
+        r.storage.put_cf(schema::cf::CHANNELS, &PUB.to_be_bytes(), &serde_json::to_vec(&row).unwrap()).unwrap();
+        assert!(r.storage.add_channel_member(PUB, &c.addr, 1, "creator").unwrap());
+        r.storage.put_cf(schema::cf::USERS, c.addr.as_bytes(), br#"{"registered_at":1000}"#).unwrap();
+
+        let sk = crypto::generate_keypair();
+        let d = W { addr: crypto::device_pubkey_to_address(&sk.verifying_key()).unwrap(), sk };
+        let w = wallet();
+        let t = now() - 10_000;
+        assert!(ok(&join(&d, PUB, None, t)) && ok(&chat(&d, PUB, t + 1)));
+
+        let mute = |at| {
+            let p = ChannelMutePayload { channel_id: PUB, target_user: d.addr.clone(), duration_secs: 0, reason: None };
+            sign(&c, MessageType::ChannelMute, rmp_serde::to_vec_named(&p).unwrap(), at)
+        };
+        let unmute = |at| {
+            let p = ChannelUnmutePayload { channel_id: PUB, target_user: d.addr.clone() };
+            sign(&c, MessageType::ChannelUnmute, rmp_serde::to_vec_named(&p).unwrap(), at)
+        };
+        let unban = |target: &str, at| {
+            let p = ChannelUnbanPayload { channel_id: PUB, target_user: target.to_string() };
+            sign(&c, MessageType::ChannelUnban, rmp_serde::to_vec_named(&p).unwrap(), at)
+        };
+        assert!(ok(&mute(t + 2)));
+        assert!(refused(&chat(&d, PUB, t + 3)).contains("muted"));
+        assert!(ok(&unmute(t + 4)) && ok(&chat(&d, PUB, t + 5)));
+        assert!(ok(&kick(&c, PUB, &d.addr, t + 6)));
+        assert!(!r.storage.exists_cf(schema::cf::CHANNEL_MEMBERS, &schema::encode_channel_member_key(PUB, &d.addr)).unwrap());
+        assert!(ok(&ban(&c, PUB, &d.addr, t + 7)));
+        assert!(refused(&chat(&d, PUB, t + 8)).contains("banned"));
+
+        // The device links to a wallet that is a member: still banned.
+        assert!(ok(&join(&w, PUB, None, t + 9)) && ok(&chat(&w, PUB, t + 10)));
+        let claim = |device: &W, owner: &W| {
+            r.identity
+                .register_device(&crate::storage::rocks::DeviceClaim {
+                    device_address: device.addr.clone(),
+                    wallet_address: owner.addr.clone(),
+                    device_pubkey_hex: hex::encode(device.sk.verifying_key().to_bytes()),
+                    wallet_signature: "test".into(),
+                    registered_at: 1_000,
+                })
+                .unwrap()
+        };
+        claim(&d, &w);
+        assert!(refused(&chat(&w, PUB, t + 11)).contains("banned"));
+        assert!(refused(&chat(&d, PUB, t + 12)).contains("banned"));
+        // An unban of the wallet ends it; a new ban of the linked device
+        // counts at once and takes the wallet out of the channel.
+        assert!(ok(&unban(&w.addr, t + 13)) && ok(&chat(&w, PUB, t + 14)));
+        assert!(ok(&ban(&c, PUB, &d.addr, t + 15)));
+        assert!(!r.storage.exists_cf(schema::cf::CHANNEL_MEMBERS, &schema::encode_channel_member_key(PUB, &w.addr)).unwrap());
+        assert!(refused(&chat(&w, PUB, t + 16)).contains("banned"));
+        assert!(ok(&unban(&d.addr, t + 17)) && ok(&join(&w, PUB, None, t + 18)));
+
+        // A ban of the creator's own device never counts for the creator (it is
+        // stored, not refused: a node may know the link and another one not).
+        let sk = crypto::generate_keypair();
+        let cd = W { addr: crypto::device_pubkey_to_address(&sk.verifying_key()).unwrap(), sk };
+        claim(&cd, &c);
+        assert!(ok(&ban(&c, PUB, &cd.addr, t + 19)));
+        assert!(ok(&chat(&c, PUB, t + 20)) && ok(&chat(&cd, PUB, t + 21)));
+        // Nothing that is no address.
+        assert!(refused(&ban(&c, PUB, "ogd1nonsense", t + 22)).contains("target_user"));
+        assert!(refused(&kick(&c, PUB, &format!("klv1{}", "x".repeat(100)), t + 23)).contains("target_user"));
     }
 
     fn chat(w: &W, cid: u64, ts: u64) -> Vec<u8> {

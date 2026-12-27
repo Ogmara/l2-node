@@ -96,7 +96,9 @@ fn parse_transfer_channel(args: &[&str]) -> Option<ScEvent> {
 }
 
 fn parse_delegate_device(args: &[&str], sender: &str, timestamp: u64) -> Option<ScEvent> {
-    // delegateDevice(device_pub_key: hex64, permissions: u8, expires_at: u64)
+    // delegateDevice(device_pub_key: hex64, permissions: u8, expires_at: u64, ...)
+    // Contract 0.13.0 appends signed_at and the device's signature, which the
+    // contract itself has checked.
     if args.len() < 3 {
         return None;
     }

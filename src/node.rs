@@ -1718,10 +1718,57 @@ const DEVICE_MEMBERSHIP_CHECK_INTERVAL: std::time::Duration = std::time::Duratio
 /// Full pass without a new link.
 const DEVICE_MEMBERSHIP_FULL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3600);
 
+/// One full pass of `Storage::settle_device_bans`. `false` when it stopped early.
+async fn settle_device_bans(state: &std::sync::Arc<crate::api::state::AppState>) -> bool {
+    let mut cursor = Vec::new();
+    let mut removed = 0usize;
+    loop {
+        let storage = state.storage.clone();
+        let page = tokio::task::spawn_blocking(move || {
+            storage.settle_device_bans(&cursor, crate::storage::device_members::SETTLE_PAGE)
+        })
+        .await;
+        let page = match page {
+            Ok(Ok(p)) => p,
+            Ok(Err(e)) => {
+                warn!(error = %e, "device bans: pass stopped");
+                return false;
+            }
+            Err(e) => {
+                warn!(error = %e, "device bans: pass failed");
+                return false;
+            }
+        };
+        removed += page.removed.len();
+        if let Some(engine) = &state.notification_engine {
+            for (i, (channel_id, wallet)) in page.removed.iter().enumerate() {
+                // Never a burst that overruns the WebSocket queues.
+                if i % 50 == 49 {
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                }
+                engine.channel_bots_invalidate(*channel_id).await;
+                engine.broadcast_channel_membership_change(*channel_id, "ban", wallet);
+            }
+        }
+        match page.next {
+            Some(next) => cursor = next,
+            None => break,
+        }
+    }
+    if removed > 0 {
+        info!(removed, "removed wallets from channels their device is banned from");
+    }
+    true
+}
+
 /// One full pass of `Storage::settle_device_memberships`. Announces every
 /// wallet that became a member as a join, so that members' apps pass it the
 /// channel key. An error ends the pass (`false`); the next one starts over.
 async fn settle_device_memberships(state: &std::sync::Arc<crate::api::state::AppState>) -> bool {
+    // Bans first: a banned device must not make its wallet a member.
+    if !settle_device_bans(state).await {
+        return false;
+    }
     let mut cursor = Vec::new();
     let (mut moved, mut dropped, mut complete) = (0usize, 0usize, false);
     loop {
