@@ -7967,9 +7967,8 @@ pub async fn register_device(
     }
 
     // Check device limit per wallet.
-    // If list_devices fails (e.g. corrupted entry from pre-v0.15 migration),
-    // log a warning and proceed — the new registration will overwrite the
-    // corrupted data. Better to recover than to permanently block the wallet.
+    // A storage error is logged and does not block the registration. Entries in
+    // another format or damaged ones are no error (l2-node 0.162.1).
     match state.identity.list_devices(&body.wallet_address) {
         Ok(existing) => {
             let is_update = existing.iter().any(|c| c.device_address == device_address);
@@ -7984,7 +7983,7 @@ pub async fn register_device(
             tracing::warn!(
                 error = %e,
                 wallet = %body.wallet_address,
-                "Failed to list devices (corrupted entry?), proceeding with registration"
+                "Failed to list devices, proceeding with registration"
             );
             // Continue — the new device claim will be written regardless
         }

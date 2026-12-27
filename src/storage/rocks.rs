@@ -7019,13 +7019,43 @@ impl Storage {
         let entries = self.prefix_iter_cf(cf::WALLET_DEVICES, &prefix, 50)?;
         let mut claims = Vec::with_capacity(entries.len());
 
-        for (_key, value) in entries {
-            let claim: DeviceClaim = rmp_serde::from_slice(&value)
-                .context("deserializing DeviceClaim")?;
-            claims.push(claim);
+        for (key, value) in entries {
+            // Every row names its device in the key, so a JSON or damaged value
+            // never hides the wallet's other devices (l2-node 0.162.1).
+            let Ok(device_address) = std::str::from_utf8(&key[prefix.len()..]) else {
+                tracing::warn!(wallet = %wallet_address, "device row with an unreadable key, skipped");
+                continue;
+            };
+            claims.push(match rmp_serde::from_slice(&value) {
+                Ok(claim) => claim,
+                Err(_) => legacy_device_claim(wallet_address, device_address, &value),
+            });
         }
 
         Ok(claims)
+    }
+}
+
+/// A `WALLET_DEVICES` row that is not a msgpack [`DeviceClaim`]: JSON from
+/// [`Storage::backfill_delegation_map`] (on-chain links, also after every
+/// snapshot start), [`Storage::migrate_device_hrp`] or an old chain scanner,
+/// or damaged. Wallet and device come from the row's key. Without a readable
+/// time it counts as the oldest possible, so any real claim replaces it.
+fn legacy_device_claim(wallet_address: &str, device_address: &str, value: &[u8]) -> DeviceClaim {
+    let row: serde_json::Value = serde_json::from_slice(value).unwrap_or_default();
+    let text = |field: &str| row.get(field).and_then(|v| v.as_str()).map(str::to_string);
+    let time = |field: &str| row.get(field).and_then(|v| v.as_u64());
+    DeviceClaim {
+        device_address: device_address.to_string(),
+        wallet_address: wallet_address.to_string(),
+        device_pubkey_hex: crate::crypto::address_to_pubkey_bytes(device_address)
+            .map(hex::encode)
+            .unwrap_or_default(),
+        wallet_signature: text("wallet_signature").unwrap_or_default(),
+        // `created_at` is chain time, in seconds.
+        registered_at: time("registered_at")
+            .or_else(|| time("created_at").map(|s| s.saturating_mul(1000)))
+            .unwrap_or(0),
     }
 }
 

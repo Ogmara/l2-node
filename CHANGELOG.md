@@ -5,6 +5,21 @@ All notable changes to the Ogmara L2 node will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.162.1] - 2026-12-27
+
+### Security
+
+- **A ban or mute of a linked device did not stop the messages of some wallets** (0.162.0 only). It affected
+  the wallets named below. They also could not join a channel in which any device address was banned.
+
+### Fixed
+
+- **One device entry in another format broke the whole device list of a wallet.** `GET /api/v1/devices` then
+  answered 500, the limit of 10 devices was not checked, and a `DeviceDelegation` for that wallet was not applied.
+  Affected are wallets that linked a device by transaction, on nodes that started from a snapshot or an older
+  version, and wallets with device links from before 0.15.0. The node now reads these entries, and a damaged one no longer hides the
+  others. A link this node missed because of it has to be made again.
+
 ## [0.162.0] - 2026-12-27
 
 ### Fixed

@@ -375,6 +375,42 @@ mod tests {
         assert!(r.joined.is_empty() && r.dropped.is_empty(), "idempotent");
     }
 
+    /// Some device rows are JSON (`backfill_delegation_map`). One such row made
+    /// the whole list fail, and with it the ban check (l2-node 0.162.1).
+    #[test]
+    fn a_json_or_damaged_device_row_hides_neither_the_other_devices_nor_a_ban() {
+        let (s, _d) = setup(0);
+        link(&s);
+        let pubkey = [7u8; 32];
+        let vk = ed25519_dalek::SigningKey::from_bytes(&pubkey).verifying_key();
+        let old = crate::crypto::device_pubkey_to_address(&vk).unwrap();
+        let put = |device: &str, value: &[u8]| {
+            s.put_cf(cf::WALLET_DEVICES, &schema::encode_wallet_device_key(W, device), value).unwrap();
+        };
+        let chain = serde_json::json!({"device_address": "klv1other", "wallet_address": "klv1else", "created_at": 1_775_000_000u64});
+        put(&old, &serde_json::to_vec(&chain).unwrap());
+        put("ogd1migrated", br#"{"device_address":"ogd1migrated","registered_at":1775000000123,"wallet_signature":"ef"}"#);
+        put("ogd1damaged", &[0xc1, 0x00]);
+        put("ogd1empty", b"");
+
+        let list = s.list_devices(W).unwrap();
+        assert_eq!(list.len(), 5);
+        let get = |a: &str| list.iter().find(|c| c.device_address == a).unwrap();
+        assert!(list.iter().all(|c| c.wallet_address == W), "wallet and device come from the key");
+        assert_eq!(get(D).registered_at, 200);
+        assert_eq!(get(&old).registered_at, 1_775_000_000_000, "seconds become milliseconds");
+        assert_eq!(get(&old).device_pubkey_hex, hex::encode(vk.as_bytes()));
+        assert_eq!(get("ogd1migrated").registered_at, 1_775_000_000_123);
+        assert_eq!(get("ogd1migrated").wallet_signature, "ef");
+        assert_eq!(get("ogd1damaged").registered_at, 0);
+        assert_eq!(get("ogd1empty").registered_at, 0);
+
+        // The ban of the linked device still counts for the wallet.
+        let ban = serde_json::to_vec(&serde_json::json!({"banned_at": 300u64, "timestamp": 300u64})).unwrap();
+        s.put_channel_moderation(ModerationRow::Ban, CID, D, &ban).unwrap();
+        assert!(s.is_moderated(ModerationRow::Ban, CID, W).unwrap());
+    }
+
     #[test]
     fn a_wallet_that_already_joined_only_loses_the_double() {
         let (s, _d) = setup(1);
