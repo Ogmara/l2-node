@@ -7804,7 +7804,7 @@ pub struct RegisterDeviceRequest {
     /// signature are present and valid, the node constructs a dual-signed
     /// `DeviceDelegation` envelope and gossips it to peers, so every node
     /// learns the device→wallet mapping for **free** (no on-chain TX). Peers
-    /// re-verify both signatures (see `router::verify_device_delegation_claim`),
+    /// re-verify both signatures (see `router::verify_delegation_claim_with`),
     /// so a relaying node is never trusted: impersonating a wallet needs the
     /// wallet key, hijacking a device needs the device key.
     ///
@@ -7904,7 +7904,7 @@ pub async fn register_device(
     // signed this exact string.
     // Canonical claim uses the LOWERCASE device pubkey (matches the SDK's
     // buildDeviceClaim and the gossip-side verify in
-    // router::verify_device_delegation_claim). Using the lowercased local var
+    // router::verify_delegation_claim_with). Using the lowercased local var
     // here keeps local-verify, gossip-build, and gossip-verify byte-identical,
     // so a non-lowercase client fails consistently (closed) instead of
     // registering locally but silently failing to propagate.
@@ -8084,7 +8084,7 @@ pub async fn register_device(
             // ONLY when the wallet authorized the claim (verified above) AND a
             // device_signature is supplied. The device proof-of-possession is
             // verified by the router during gossip-build below
-            // (verify_device_delegation_claim), which is the authoritative gate
+            // (verify_delegation_claim_with), which is the authoritative gate
             // — an invalid device_signature yields propagated=false, never a
             // bad envelope. The node constructs the dual-signed envelope from
             // the two claim signatures it holds; peers re-verify both, so no
@@ -8134,7 +8134,7 @@ pub async fn register_device(
 ///
 /// The propagated artifact is the wallet-signed claim plus the device's
 /// proof-of-possession over the SAME claim — so any receiving node verifies
-/// the binding itself (see `router::verify_device_delegation_claim`) and never
+/// the binding itself (see `router::verify_delegation_claim_with`) and never
 /// trusts this node. This is the FREE, permissionless delegation path: no
 /// on-chain transaction, just two signatures the clients already produce.
 ///
@@ -8223,7 +8223,7 @@ async fn build_and_gossip_dual_delegation(
     };
 
     // Route through the full pipeline (re-verifies BOTH signatures via
-    // verify_device_delegation_claim, stores, applies). On Accepted/Duplicate
+    // verify_delegation_claim_with, stores, applies). On Accepted/Duplicate
     // the mapping is durable network-wide; publish to gossip.
     match state.router.process_message(&envelope_bytes) {
         RouteResult::Accepted { raw_bytes, .. } => {

@@ -771,6 +771,116 @@ fn verify_enc_claim_with(
 }
 
 
+/// Dual-signature verification for a `DeviceDelegation` envelope (P-0).
+///
+/// Both the WALLET (authorizes the binding) and the DEVICE (proves it
+/// holds the key) must have signed the canonical claim string
+/// `ogmara-device-claim:{network}:{device_pub_key_lowercase}:{wallet}:{timestamp}`
+/// in Klever message format (`network` folded in per audit 2026-08-16 C1
+/// follow-up — this claim's signature is the sole authority and never
+/// covers `msg_id`, so it needs its own network binding):
+///   * `envelope.signature` — the wallet's signature, checked against
+///     `envelope.author` (the wallet `wallet_key`).
+///   * `payload.device_signature` — the device's signature, checked
+///     against the device public key in the payload.
+///
+/// A relaying node is never trusted: a receiver re-derives the claim from
+/// the envelope and re-verifies both signatures, so it cannot be tricked
+/// into storing a binding the wallet didn't authorize or the device
+/// doesn't control.
+fn verify_delegation_claim_with(
+    network: &str,
+    envelope: &Envelope,
+    wallet_key: &ed25519_dalek::VerifyingKey,
+    wallet_sig: &ed25519_dalek::Signature,
+) -> Result<()> {
+    let payload: DeviceDelegationPayload =
+        rmp_serde::from_slice(&envelope.payload)
+            .context("DeviceDelegation payload decode for signature verification")?;
+
+    // Canonical claim string — lowercase device pubkey so the bytes the
+    // two signers signed are reproduced exactly on every node. Network-
+    // bound (audit 2026-08-16 C1 follow-up): this claim's signature is
+    // the SOLE authority here (msg_id equality alone proves nothing — it
+    // is a public hash, not a MAC, and this claim scheme never covers
+    // msg_id), so without the network in the claim itself a captured
+    // testnet claim would re-verify unchanged on mainnet.
+    let device_pubkey_hex = payload.device_pub_key.to_ascii_lowercase();
+    let claim = format!(
+        "ogmara-device-claim:{}:{}:{}:{}",
+        network, device_pubkey_hex, envelope.author, envelope.timestamp
+    );
+
+    // 1) Wallet authorizes the binding.
+    signing::verify_klever_message(wallet_key, claim.as_bytes(), wallet_sig)
+        .map_err(|_| anyhow::anyhow!("DeviceDelegation wallet claim signature invalid"))?;
+
+    // 2) Device proves possession of its key over the SAME claim.
+    let dev_pubkey_bytes: [u8; 32] = hex::decode(&device_pubkey_hex)
+        .context("device_pub_key hex")?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("device_pub_key must be 32 bytes"))?;
+    let dev_key = ed25519_dalek::VerifyingKey::from_bytes(&dev_pubkey_bytes)
+        .map_err(|e| anyhow::anyhow!("invalid device public key: {}", e))?;
+    let dev_sig_bytes = hex::decode(&payload.device_signature)
+        .map_err(|_| anyhow::anyhow!("device_signature is not valid hex"))?;
+    let dev_sig = ed25519_dalek::Signature::from_slice(&dev_sig_bytes)
+        .map_err(|_| anyhow::anyhow!("device_signature must be 64 bytes"))?;
+    signing::verify_klever_message(&dev_key, claim.as_bytes(), &dev_sig)
+        .map_err(|_| anyhow::anyhow!("DeviceDelegation device proof-of-possession invalid"))?;
+
+    // The signed claim covers only the device↔wallet↔timestamp binding —
+    // NOT `permissions`/`expires_at`. To stop a relaying node from forging
+    // those fields (recomputing msg_id and riding the genuine claim
+    // signatures), require the canonical values at the gate. Device→wallet
+    // resolution ignores permissions today, but enforcing the canonical
+    // form here removes the forgery surface entirely and keeps a future
+    // code path from ever trusting relay-supplied permissions. The node's
+    // own builder (`build_and_gossip_dual_delegation`) always emits exactly
+    // these values. Granular/expiring delegations, if ever needed, must
+    // bring permissions+expiry under the signature (P-2+).
+    if !(payload.permissions.can_send_messages
+        && payload.permissions.can_create_channels
+        && payload.permissions.can_update_profile)
+        || payload.expires_at.is_some()
+    {
+        anyhow::bail!(
+            "DeviceDelegation must carry canonical permissions and no expiry \
+             (unsigned fields; rejected to prevent relay forgery)"
+        );
+    }
+
+    Ok(())
+}
+
+/// The device key (lowercase hex) a `DeviceDelegation` names; `None` for any
+/// other type or an undecodable payload. With the author and the timestamp it is
+/// the whole claim the wallet signed.
+pub(crate) fn delegation_device(envelope: &Envelope) -> Option<String> {
+    if envelope.msg_type != MessageType::DeviceDelegation {
+        return None;
+    }
+    let p: DeviceDelegationPayload = rmp_serde::from_slice(&envelope.payload).ok()?;
+    Some(p.device_pub_key.to_ascii_lowercase())
+}
+
+/// Most `DeviceDelegation`s of one wallet with the same timestamp (l2-node 0.164.0).
+/// It bounds the search in `MessageRouter::delegation_claim_stored`. A wallet has
+/// at most 10 devices and signs each link by itself.
+const MAX_DELEGATIONS_PER_TIMESTAMP: usize = 64;
+
+/// `true` when peers accept a stored `DeviceDelegation`: its structure is valid and
+/// both signatures verify. The signatures miss unknown fields such as `sig_alg`,
+/// which nodes before 0.156.0 ignored; rows from before 0.49.0 may be forged.
+pub(crate) fn is_valid_delegation(network: &str, envelope: &Envelope) -> bool {
+    envelope.msg_type == MessageType::DeviceDelegation
+        && envelope.validate_structure().is_ok()
+        && crypto::address_to_verifying_key(&envelope.author).is_ok_and(|key| {
+            ed25519_dalek::Signature::from_slice(&envelope.signature)
+                .is_ok_and(|sig| verify_delegation_claim_with(network, envelope, &key, &sig).is_ok())
+        })
+}
+
 /// Canonical `DeviceEncBinding` claim string (protocol §2.4), v1 without a
 /// KEM key, v2 with `(kem_alg, decoded kem_pub)`. Hex inputs are lowercased
 /// here; `kem_pub` enters only as the lowercase hex of its Keccak-256.
@@ -1461,8 +1571,21 @@ impl MessageRouter {
         // (a refused envelope is never stored or indexed for identity-sync).
         // Over gossip a `Rejected` maps to Ignore: a relayer may not have seen
         // the revoke.
-        let _enc_key_guard = matches!(envelope.msg_type, MessageType::DeviceEncBinding | MessageType::DeviceEncRevoke)
-            .then(|| self.storage.enc_key_lock());
+        //
+        // A `DeviceDelegation` takes it for the same reason (l2-node 0.164.0):
+        // two copies of one claim must not both pass the check below.
+        let _enc_key_guard = matches!(
+            envelope.msg_type,
+            MessageType::DeviceEncBinding | MessageType::DeviceEncRevoke | MessageType::DeviceDelegation
+        )
+        .then(|| self.storage.enc_key_lock());
+        if envelope.msg_type == MessageType::DeviceDelegation {
+            match self.delegation_claim_stored(&envelope) {
+                Ok(true) => return RouteResult::Duplicate,
+                Ok(false) => {}
+                Err(result) => return result,
+            }
+        }
         if let Err(result) = self.check_enc_op(&envelope, &resolved_author, ingress) {
             return result;
         }
@@ -1883,7 +2006,7 @@ impl MessageRouter {
         // unforgeable: impersonating a wallet needs the wallet key; hijacking
         // a device needs the device key.
         if envelope.msg_type == MessageType::DeviceDelegation {
-            return self.verify_device_delegation_claim(envelope, &verifying_key, &signature);
+            return verify_delegation_claim_with(&self.network, envelope, &verifying_key, &signature);
         }
 
         // DeviceEncBinding / DeviceEncRevoke are wallet-authorized over a canonical
@@ -1935,86 +2058,43 @@ impl MessageRouter {
         })
     }
 
-    /// Dual-signature verification for a `DeviceDelegation` envelope (P-0).
+    /// `true` when a delegation of the same claim (wallet, device, timestamp) is
+    /// already stored (l2-node 0.164.0). The two signatures cover only the claim, so
+    /// anybody can make more envelopes of one genuine delegation, each with its own
+    /// `msg_id` (hex case, msgpack form, extra map keys), and the device itself can
+    /// sign the claim again. Such a copy is a `Duplicate`: not stored, not served in
+    /// identity-sync, not relayed, and it costs the wallet no rate limit slot.
     ///
-    /// Both the WALLET (authorizes the binding) and the DEVICE (proves it
-    /// holds the key) must have signed the canonical claim string
-    /// `ogmara-device-claim:{network}:{device_pub_key_lowercase}:{wallet}:{timestamp}`
-    /// in Klever message format (`network` folded in per audit 2026-08-16 C1
-    /// follow-up — this claim's signature is the sole authority and never
-    /// covers `msg_id`, so it needs its own network binding):
-    ///   * `envelope.signature` — the wallet's signature, checked against
-    ///     `envelope.author` (the wallet `wallet_key`).
-    ///   * `payload.device_signature` — the device's signature, checked
-    ///     against the device public key in the payload.
+    /// A stored one that peers would refuse (`is_valid_delegation`, or too large)
+    /// does not count, so the genuine one is still accepted.
     ///
-    /// A relaying node is never trusted: a receiver re-derives the claim from
-    /// the envelope and re-verifies both signatures, so it cannot be tricked
-    /// into storing a binding the wallet didn't authorize or the device
-    /// doesn't control.
-    fn verify_device_delegation_claim(
-        &self,
-        envelope: &Envelope,
-        wallet_key: &ed25519_dalek::VerifyingKey,
-        wallet_sig: &ed25519_dalek::Signature,
-    ) -> Result<()> {
-        let payload: DeviceDelegationPayload =
-            rmp_serde::from_slice(&envelope.payload)
-                .context("DeviceDelegation payload decode for signature verification")?;
-
-        // Canonical claim string — lowercase device pubkey so the bytes the
-        // two signers signed are reproduced exactly on every node. Network-
-        // bound (audit 2026-08-16 C1 follow-up): this claim's signature is
-        // the SOLE authority here (msg_id equality alone proves nothing — it
-        // is a public hash, not a MAC, and this claim scheme never covers
-        // msg_id), so without `self.network` in the claim itself a captured
-        // testnet claim would re-verify unchanged on mainnet.
-        let device_pubkey_hex = payload.device_pub_key.to_ascii_lowercase();
-        let claim = format!(
-            "ogmara-device-claim:{}:{}:{}:{}",
-            self.network, device_pubkey_hex, envelope.author, envelope.timestamp
-        );
-
-        // 1) Wallet authorizes the binding.
-        signing::verify_klever_message(wallet_key, claim.as_bytes(), wallet_sig)
-            .map_err(|_| anyhow::anyhow!("DeviceDelegation wallet claim signature invalid"))?;
-
-        // 2) Device proves possession of its key over the SAME claim.
-        let dev_pubkey_bytes: [u8; 32] = hex::decode(&device_pubkey_hex)
-            .context("device_pub_key hex")?
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("device_pub_key must be 32 bytes"))?;
-        let dev_key = ed25519_dalek::VerifyingKey::from_bytes(&dev_pubkey_bytes)
-            .map_err(|e| anyhow::anyhow!("invalid device public key: {}", e))?;
-        let dev_sig_bytes = hex::decode(&payload.device_signature)
-            .map_err(|_| anyhow::anyhow!("device_signature is not valid hex"))?;
-        let dev_sig = ed25519_dalek::Signature::from_slice(&dev_sig_bytes)
-            .map_err(|_| anyhow::anyhow!("device_signature must be 64 bytes"))?;
-        signing::verify_klever_message(&dev_key, claim.as_bytes(), &dev_sig)
-            .map_err(|_| anyhow::anyhow!("DeviceDelegation device proof-of-possession invalid"))?;
-
-        // The signed claim covers only the device↔wallet↔timestamp binding —
-        // NOT `permissions`/`expires_at`. To stop a relaying node from forging
-        // those fields (recomputing msg_id and riding the genuine claim
-        // signatures), require the canonical values at the gate. Device→wallet
-        // resolution ignores permissions today, but enforcing the canonical
-        // form here removes the forgery surface entirely and keeps a future
-        // code path from ever trusting relay-supplied permissions. The node's
-        // own builder (`build_and_gossip_dual_delegation`) always emits exactly
-        // these values. Granular/expiring delegations, if ever needed, must
-        // bring permissions+expiry under the signature (P-2+).
-        if !(payload.permissions.can_send_messages
-            && payload.permissions.can_create_channels
-            && payload.permissions.can_update_profile)
-            || payload.expires_at.is_some()
-        {
-            anyhow::bail!(
-                "DeviceDelegation must carry canonical permissions and no expiry \
-                 (unsigned fields; rejected to prevent relay forgery)"
-            );
+    /// Refuses the envelope when the wallet already has
+    /// `MAX_DELEGATIONS_PER_TIMESTAMP` others with this timestamp: it can sign any
+    /// number of them, for keys it makes up, and every check would read them all.
+    fn delegation_claim_stored(&self, envelope: &Envelope) -> Result<bool, RouteResult> {
+        let storage_err = |e: anyhow::Error| RouteResult::Rejected(internal_error("delegation claim lookup", e));
+        let Some(device) = delegation_device(envelope) else { return Ok(false) };
+        let prefix = schema::identity_envelope_time_prefix(&envelope.author, envelope.msg_type_u8(), envelope.timestamp);
+        let rows = self
+            .storage
+            .prefix_iter_cf(schema::cf::IDENTITY_ENVELOPES, &prefix, MAX_DELEGATIONS_PER_TIMESTAMP)
+            .map_err(storage_err)?;
+        for (key, _) in &rows {
+            let Ok(msg_id) = <[u8; 32]>::try_from(&key[prefix.len()..]) else { continue };
+            let Some(raw) = self.storage.get_message(&msg_id).map_err(storage_err)? else { continue };
+            let Ok(stored) = rmp_serde::from_slice::<Envelope>(&raw) else { continue };
+            if stored.author == envelope.author
+                && delegation_device(&stored).as_ref() == Some(&device)
+                && !validation::is_oversized(&validation::without_padding(&raw))
+                && is_valid_delegation(&self.network, &stored)
+            {
+                return Ok(true);
+            }
         }
-
-        Ok(())
+        if rows.len() >= MAX_DELEGATIONS_PER_TIMESTAMP {
+            return Err(RouteResult::Rejected("too many device delegations with the same timestamp".into()));
+        }
+        Ok(false)
     }
 
     /// Verify a `DeviceEncBinding` / `DeviceEncRevoke` envelope (P0 E2E).
@@ -2027,7 +2107,7 @@ impl MessageRouter {
     /// No device co-signature: an X25519 encryption key cannot produce a signature,
     /// and the wallet signature is the sole authority (binding a key the wallet does
     /// not control only harms that wallet). `network` is folded in (audit 2026-08-16
-    /// C1 follow-up) for the same reason as `verify_device_delegation_claim`: this
+    /// C1 follow-up) for the same reason as `verify_delegation_claim_with`: this
     /// claim's signature is the sole authority and never covers `msg_id`.
     fn verify_device_enc_claim(
         &self,
@@ -14733,6 +14813,161 @@ mod synced_delegation_future_ts_tests {
         };
         let dev_addr = crypto::device_pubkey_to_address(&device.verifying_key()).unwrap();
         (rmp_serde::to_vec_named(&e).unwrap(), dev_addr)
+    }
+
+    /// `raw` with another payload form and the matching `msg_id`; the signatures
+    /// stay valid.
+    fn variant(raw: &[u8], wallet: &ed25519_dalek::SigningKey, f: &dyn Fn(&DeviceDelegationPayload) -> Vec<u8>) -> Vec<u8> {
+        let mut e: Envelope = rmp_serde::from_slice(raw).unwrap();
+        e.payload = f(&rmp_serde::from_slice(&e.payload).unwrap());
+        e.msg_id = crypto::compute_msg_id("testnet", &wallet.verifying_key().to_bytes(), &e.payload, e.timestamp);
+        rmp_serde::to_vec_named(&e).unwrap()
+    }
+
+    /// With one more map entry, `n` bytes long.
+    fn extended(p: &DeviceDelegationPayload, n: usize) -> Vec<u8> {
+        let mut v = serde_json::to_value(p).unwrap();
+        v["x"] = "x".repeat(n).into();
+        rmp_serde::to_vec_named(&v).unwrap()
+    }
+
+    fn indexed(s: &Storage) -> Vec<Vec<u8>> {
+        s.prefix_iter_cf(schema::cf::IDENTITY_ENVELOPES, &[], 100).unwrap().into_iter().map(|(k, _)| k).collect()
+    }
+
+    fn id_of(raw: &[u8]) -> [u8; 32] {
+        rmp_serde::from_slice::<Envelope>(raw).unwrap().msg_id
+    }
+
+    /// Anybody can make more envelopes of a genuine delegation (l2-node 0.164.0).
+    #[test]
+    fn copies_of_a_delegation_claim_are_duplicates() {
+        let (r, _d) = router();
+        let (wallet, device, other) = (crypto::generate_keypair(), crypto::generate_keypair(), crypto::generate_keypair());
+        let ts = now();
+        let (raw, dev_addr) = delegation(&wallet, &device, ts);
+        assert!(matches!(r.process_message(&raw), RouteResult::Accepted { .. }));
+        let copies = [
+            variant(&raw, &wallet, &|p| rmp_serde::to_vec(p).unwrap()),
+            variant(&raw, &wallet, &|p| extended(p, 10)),
+            variant(&raw, &wallet, &|p| {
+                let mut p = p.clone();
+                p.device_pub_key.make_ascii_uppercase();
+                p.device_signature.make_ascii_uppercase();
+                rmp_serde::to_vec_named(&p).unwrap()
+            }),
+        ];
+        for copy in &copies {
+            assert_ne!(id_of(copy), id_of(&raw));
+            for res in [r.process_message(copy), r.process_gossip_message(copy), r.process_synced_message(copy)] {
+                assert!(matches!(res, RouteResult::Duplicate), "{res:?}");
+            }
+            assert!(r.storage.get_message(&id_of(copy)).unwrap().is_none(), "not stored");
+        }
+        assert_eq!(indexed(&r.storage).len(), 1);
+        // Another device in the same millisecond and a later claim are no copies.
+        assert!(matches!(r.process_message(&delegation(&wallet, &other, ts).0), RouteResult::Accepted { .. }));
+        assert!(matches!(r.process_message(&delegation(&wallet, &device, ts + 1).0), RouteResult::Accepted { .. }));
+        assert_eq!(indexed(&r.storage).len(), 3);
+        // A forged one is refused as before.
+        let mut forged: Envelope = rmp_serde::from_slice(&copies[0]).unwrap();
+        forged.signature[0] ^= 1;
+        assert!(matches!(r.process_message(&rmp_serde::to_vec_named(&forged).unwrap()), RouteResult::Invalid(_)));
+        assert_eq!(r.storage.resolve_wallet(&dev_addr).unwrap(), Some(crypto::pubkey_to_address(&wallet.verifying_key()).unwrap()));
+    }
+
+    /// A wallet can sign any number of delegations with one timestamp.
+    #[test]
+    fn delegations_with_one_timestamp_are_limited() {
+        let (r, _d) = router();
+        let wallet = crypto::generate_keypair();
+        let ts = now();
+        let first = delegation(&wallet, &crypto::generate_keypair(), ts).0;
+        let mut accepted = usize::from(matches!(r.process_synced_message(&first), RouteResult::Accepted { .. }));
+        for _ in 0..70 {
+            match r.process_synced_message(&delegation(&wallet, &crypto::generate_keypair(), ts).0) {
+                RouteResult::Accepted { .. } => accepted += 1,
+                RouteResult::Rejected(_) => {}
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!((accepted, indexed(&r.storage).len()), (64, 64));
+        let copy = variant(&first, &wallet, &|p| extended(p, 10));
+        assert!(matches!(r.process_synced_message(&copy), RouteResult::Duplicate));
+        // Any other timestamp still works.
+        assert!(matches!(r.process_synced_message(&delegation(&wallet, &crypto::generate_keypair(), ts + 1).0), RouteResult::Accepted { .. }));
+    }
+
+    /// Nodes before 0.156.0 stored a delegation to which somebody had added a
+    /// `sig_alg`. Peers refuse it, so it never replaces the genuine one.
+    #[test]
+    fn a_stored_delegation_peers_refuse_does_not_count() {
+        let (r, _d) = router();
+        let s = &r.storage;
+        let (wallet, device) = (crypto::generate_keypair(), crypto::generate_keypair());
+        let w_addr = crypto::pubkey_to_address(&wallet.verifying_key()).unwrap();
+        let (raw, _) = delegation(&wallet, &device, now());
+        // Several, so that some sort before the genuine one in the index.
+        for n in 0..8 {
+            let mut bad: Envelope = rmp_serde::from_slice(&variant(&raw, &wallet, &|p| extended(p, n))).unwrap();
+            bad.sig_alg = Some(9);
+            s.store_message(&bad.msg_id, &rmp_serde::to_vec_named(&bad).unwrap()).unwrap();
+            s.put_cf(schema::cf::IDENTITY_ENVELOPES, &schema::encode_identity_envelope_key(&w_addr, 0x31, bad.timestamp, &bad.msg_id), &[]).unwrap();
+        }
+        assert!(matches!(r.process_synced_message(&raw), RouteResult::Accepted { .. }));
+        crate::node::drop_delegation_copies(s, "testnet").unwrap();
+        assert!(indexed(s).iter().any(|k| k.ends_with(&id_of(&raw))), "the genuine one is still served");
+    }
+
+    /// Copies stored by an older version leave the index; one good envelope per
+    /// claim stays, and a stored bad one does not block the genuine one.
+    #[test]
+    fn stored_copies_of_a_delegation_leave_the_index() {
+        let (r, _d) = router();
+        let s = &r.storage;
+        let (wallet, device, other) = (crypto::generate_keypair(), crypto::generate_keypair(), crypto::generate_keypair());
+        let w_addr = crypto::pubkey_to_address(&wallet.verifying_key()).unwrap();
+        let ts = now();
+        let store = |raw: &[u8]| {
+            let e: Envelope = rmp_serde::from_slice(raw).unwrap();
+            s.store_message(&e.msg_id, raw).unwrap();
+            s.put_cf(schema::cf::IDENTITY_ENVELOPES, &schema::encode_identity_envelope_key(&w_addr, 0x31, e.timestamp, &e.msg_id), &[]).unwrap();
+        };
+        let (raw, _) = delegation(&wallet, &device, ts);
+        let large = |n: usize| variant(&raw, &wallet, &|p| extended(p, 5_000 + n));
+        let mut forged: Envelope = rmp_serde::from_slice(&variant(&raw, &wallet, &|p| extended(p, 1))).unwrap();
+        forged.signature = vec![0; 64];
+        let forged = rmp_serde::to_vec_named(&forged).unwrap();
+        // Only bad ones stored: the genuine one is accepted.
+        (0..4).for_each(|n| store(&large(n)));
+        store(&forged);
+        assert!(matches!(r.process_synced_message(&raw), RouteResult::Accepted { .. }));
+        for n in 0..4 {
+            store(&variant(&raw, &wallet, &|p| extended(p, 10 + n)));
+        }
+        let (second, later) = (delegation(&wallet, &other, ts).0, delegation(&wallet, &device, ts + 1).0);
+        store(&second);
+        store(&later);
+        // Only an oversized one of this claim: still the wallet's evidence.
+        let (alone, _) = delegation(&wallet, &other, ts + 2);
+        let alone = [0, 1].map(|n| variant(&alone, &wallet, &|p| extended(p, 5_000 + n)));
+        alone.iter().for_each(|raw| store(raw));
+        assert_eq!(indexed(s).len(), 14);
+
+        crate::node::drop_delegation_copies(s, "testnet").unwrap();
+        let left: Vec<[u8; 32]> = indexed(s).iter().map(|k| k[k.len() - 32..].try_into().unwrap()).collect();
+        let envelopes: Vec<Envelope> = left.iter().map(|id| rmp_serde::from_slice(&s.get_message(id).unwrap().unwrap()).unwrap()).collect();
+        let good = |device: &ed25519_dalek::SigningKey, ts: u64| {
+            let hex = hex::encode(device.verifying_key().to_bytes());
+            envelopes.iter().filter(|e| e.timestamp == ts && delegation_device(e).as_ref() == Some(&hex) && is_valid_delegation("testnet", e)).collect::<Vec<_>>()
+        };
+        assert_eq!(good(&device, ts).len(), 1);
+        assert!(good(&device, ts)[0].payload.len() < 4_096, "the one within the limits");
+        assert_eq!(good(&other, ts).len(), 1);
+        assert!(left.contains(&id_of(&second)) && left.contains(&id_of(&later)));
+        assert_eq!(good(&other, ts + 2).len(), 1);
+        assert_eq!(s.get_stat(schema::state_keys::DELEGATION_COPIES_DROPPED_V1).unwrap(), 1);
+        assert_eq!(crate::node::drop_delegation_copies(s, "testnet").unwrap(), 0, "idempotent");
     }
 
     // A far-future delegation would set a claim time that outlasts every

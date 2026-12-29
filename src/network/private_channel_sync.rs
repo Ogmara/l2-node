@@ -296,7 +296,7 @@ pub fn build_device_auth_claim(
 
 /// The canonical device-delegation claim string a wallet signs to delegate
 /// a device key — byte-identical to the one `router::
-/// verify_device_delegation_claim` and `POST /devices/register` verify.
+/// verify_delegation_claim_with` and `POST /devices/register` verify.
 pub fn device_delegation_claim_string(
     network: &str,
     device_pubkey_hex: &str,

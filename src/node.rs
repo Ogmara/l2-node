@@ -335,6 +335,87 @@ pub(crate) fn purge_device_authored_delegations(storage: &Storage) -> Result<usi
     Ok(purged)
 }
 
+/// One-time cleanup (l2-node 0.164.0): nodes before it stored every envelope of a
+/// `DeviceDelegation` claim, and anybody can make more of them
+/// (`MessageRouter::delegation_claim_stored`). Keeps one per claim (wallet,
+/// device, timestamp) in the identity index, so that this node no longer serves
+/// the others and they no longer hide a later revocation. The envelopes stay in
+/// `MESSAGES`. Returns the number of removed index rows.
+///
+/// Kept is the first one that peers accept (`router::is_valid_delegation`), if
+/// possible one within the size limits. Without a good one nothing is removed:
+/// readers check the envelopes themselves.
+pub(crate) fn drop_delegation_copies(storage: &Storage, network: &str) -> Result<usize> {
+    use crate::messages::types::MessageType;
+    use crate::storage::schema::cf;
+    let mut after: Option<Vec<u8>> = None;
+    // Index keys of the current (wallet, timestamp); they are next to each other.
+    let mut group: Vec<Vec<u8>> = Vec::new();
+    let mut dropped = 0;
+    loop {
+        let page = match &after {
+            None => storage.prefix_iter_cf(cf::IDENTITY_ENVELOPES, &[], DEVICE_PURGE_PAGE)?,
+            Some(k) => storage.prefix_iter_cf_after(cf::IDENTITY_ENVELOPES, k, &[], DEVICE_PURGE_PAGE)?,
+        };
+        let last_page = page.len() < DEVICE_PURGE_PAGE;
+        after = page.last().map(|(k, _)| k.clone());
+        for (key, _) in page {
+            // Key: wallet ++ 0xFF ++ msg_type ++ ts(8) ++ msg_id(32).
+            let Some(type_at) = key.len().checked_sub(41) else { continue };
+            if key[type_at] != MessageType::DeviceDelegation as u8 {
+                continue;
+            }
+            if group.first().is_some_and(|k| k[..k.len() - 32] != key[..key.len() - 32]) {
+                dropped += drop_copies_in(storage, network, &std::mem::take(&mut group))?;
+            }
+            group.push(key);
+        }
+        if last_page {
+            break;
+        }
+    }
+    dropped += drop_copies_in(storage, network, &group)?;
+    storage.put_cf(cf::NODE_STATE, state_keys::DELEGATION_COPIES_DROPPED_V1, &1u64.to_be_bytes())?;
+    Ok(dropped)
+}
+
+/// [`drop_delegation_copies`] for the delegations of one wallet and timestamp.
+fn drop_copies_in(storage: &Storage, network: &str, keys: &[Vec<u8>]) -> Result<usize> {
+    use crate::messages::{router, validation};
+    use crate::storage::schema::cf;
+    if keys.len() < 2 {
+        return Ok(0);
+    }
+    // Per author and device the row to keep, and whether it is within the size limits.
+    let mut kept: std::collections::HashMap<(String, String), (&[u8], bool)> = Default::default();
+    let mut dropped = 0;
+    for key in keys {
+        let Ok(msg_id) = <[u8; 32]>::try_from(&key[key.len() - 32..]) else { continue };
+        let Some(raw) = storage.get_message(&msg_id)? else { continue };
+        let Ok(env) = rmp_serde::from_slice::<crate::messages::envelope::Envelope>(&raw) else { continue };
+        let Some(device) = router::delegation_device(&env) else { continue };
+        let claim = (env.author.clone(), device);
+        let fits = !validation::is_oversized(&validation::without_padding(&raw));
+        let copy = match kept.get(&claim) {
+            // Whether it verifies or not: a good one of this claim is kept.
+            Some((_, true)) => key.as_slice(),
+            Some((_, false)) if !fits => key.as_slice(),
+            other => {
+                if !router::is_valid_delegation(network, &env) {
+                    continue;
+                }
+                let previous = other.map(|(k, _)| *k);
+                kept.insert(claim, (key.as_slice(), fits));
+                let Some(previous) = previous else { continue };
+                previous
+            }
+        };
+        storage.delete_cf(cf::IDENTITY_ENVELOPES, copy)?;
+        dropped += 1;
+    }
+    Ok(dropped)
+}
+
 /// Calls `each` with the index key and envelope of every stored
 /// `DeviceDelegation` authored by a device.
 fn for_each_device_authored_delegation(
@@ -2072,6 +2153,13 @@ impl Node {
                 match purge_device_authored_delegations(&storage) {
                     Ok(n) => info!(unlinked = n, "Device-authored delegation purge complete"),
                     Err(e) => warn!(error = %e, "Device-authored delegation purge failed; will retry next start"),
+                }
+            }
+            // l2-node 0.164.0: one stored envelope per delegation claim.
+            if storage.get_stat(state_keys::DELEGATION_COPIES_DROPPED_V1)? == 0 {
+                match drop_delegation_copies(&storage, config.network_id()) {
+                    Ok(n) => info!(dropped = n, "Cleanup of delegation copies complete"),
+                    Err(e) => warn!(error = %e, "Cleanup of delegation copies failed; will retry next start"),
                 }
             }
             match check_chain_delegations(&storage) {

@@ -5,6 +5,19 @@ All notable changes to the Ogmara L2 node will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.164.0] - 2026-12-29
+
+### Security
+
+- **A node keeps one envelope per device link.** The signatures of a `DeviceDelegation` cover the wallet, the device
+  and the time, but not the bytes of the envelope. So anybody who had a genuine one could make any number of others from
+  it, and nodes stored and served them all. That used up the wallet's rate limit, and enough of them kept a new node from
+  reaching a later revocation of the device.
+  - Further envelopes of a link the node already has are now treated as duplicates: not stored, not passed on, and
+    without cost for the wallet.
+  - A wallet can have at most 64 device links with the same timestamp. More are refused.
+  - The first start removes the existing ones from the identity sync. It needs no action.
+
 ## [0.163.0] - 2026-12-29
 
 ### Security

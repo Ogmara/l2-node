@@ -782,6 +782,10 @@ pub mod state_keys {
     /// `DeviceDelegation`s a device authored (l2-node 0.158.0,
     /// `node::purge_device_authored_delegations`).
     pub const DEVICE_AUTHORED_DELEGATIONS_PURGED_V1: &[u8] = b"migration_device_authored_delegations_purged_v1";
+    /// Sentinel: set to 1 after the one-time removal of re-encoded copies of
+    /// `DeviceDelegation`s from the identity index (l2-node 0.164.0,
+    /// `node::drop_delegation_copies`).
+    pub const DELEGATION_COPIES_DROPPED_V1: &[u8] = b"migration_delegation_copies_dropped_v1";
     /// Sentinel: set to 1 after the one-time rebuild of the device enc-key
     /// directory from the stored envelopes (l2-node 0.156.0,
     /// `node::rebuild_enc_key_directory`).
@@ -1152,6 +1156,13 @@ pub fn encode_identity_envelope_key(
     key.push(msg_type);
     key.extend_from_slice(&timestamp.to_be_bytes());
     key.extend_from_slice(msg_id);
+    key
+}
+
+/// Prefix of a wallet's identity envelopes of one type with one timestamp.
+pub fn identity_envelope_time_prefix(wallet_address: &str, msg_type: u8, timestamp: u64) -> Vec<u8> {
+    let mut key = encode_identity_envelope_key(wallet_address, msg_type, timestamp, &[0; 32]);
+    key.truncate(key.len() - 32);
     key
 }
 

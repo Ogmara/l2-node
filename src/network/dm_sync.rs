@@ -422,7 +422,7 @@ pub fn build_auth_string(
 /// the wallet at `wallet` authorized `node_id` SPECIFICALLY to backfill its
 /// DMs. Mirrors the domain-separated claim pattern already used for
 /// `DeviceDelegation`/`DeviceEncBinding` (`ogmara-device-claim:`/
-/// `ogmara-enc-bind:`, see `messages::router::verify_device_delegation_claim`/
+/// `ogmara-enc-bind:`, see `messages::router::verify_delegation_claim_with`/
 /// `verify_device_enc_claim`). `node_id` is the SAME value a client already
 /// fetches from `GET /api/v1/health` for the existing host-bound REST/WS
 /// auth — no new node-identity discovery mechanism needed.
