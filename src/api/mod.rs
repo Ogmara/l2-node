@@ -16,6 +16,7 @@ pub mod media_fallback;
 pub mod media_limiter;
 pub mod media_stream;
 pub mod media_upload;
+mod upload_drain;
 pub mod member_proofs;
 pub mod state_proofs;
 #[cfg(test)]
@@ -291,8 +292,6 @@ fn build_router(config: &Config, app_state: Arc<AppState>) -> Router {
         )
         .route("/api/v1/keys/{key_scope}", get(routes::get_key_envelope))
         .route("/api/v1/keys/{key_scope}/max-epoch", get(routes::get_key_max_epoch))
-        .route("/api/v1/media/upload", post(media_upload::upload_media)
-            .layer(axum::extract::DefaultBodyLimit::max(upload_body_limit)))
         // Device identity management
         .route("/api/v1/devices/register", post(routes::register_device))
         .route(
@@ -309,6 +308,13 @@ fn build_router(config: &Config, app_state: Arc<AppState>) -> Router {
         // Account data export
         .route("/api/v1/account/export", get(routes::export_account))
         .layer(middleware::from_fn(auth::auth_middleware));
+
+    // Outside the login check, `drain_refused` lets refusals arrive (upload_drain.rs).
+    let upload_route = Router::new()
+        .route("/api/v1/media/upload", post(media_upload::upload_media)
+            .layer(axum::extract::DefaultBodyLimit::max(upload_body_limit)))
+        .layer(middleware::from_fn(auth::auth_middleware))
+        .layer(middleware::from_fn(upload_drain::drain_refused));
 
     // PoW anti-spam endpoints (public — unauthenticated)
     let pow_routes = Router::new()
@@ -474,6 +480,7 @@ fn build_router(config: &Config, app_state: Arc<AppState>) -> Router {
         .merge(public_routes)
         .merge(optional_auth_routes)
         .merge(auth_routes)
+        .merge(upload_route)
         .merge(pow_routes)
         .merge(ws_routes)
         .merge(admin_routes)

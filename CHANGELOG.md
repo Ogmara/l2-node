@@ -5,6 +5,15 @@ All notable changes to the Ogmara L2 node will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.166.1] - 2026-12-29
+
+### Fixed
+
+- Refused uploads reach the client with their reason, such as "file too large", also behind a web server like Apache.
+  It answered "502 Bad Gateway", because the node closed the connection while the file was still being sent. The node now
+  reads the rest and throws it away: at most 128 MiB and 60 seconds per upload, 32 uploads at a time. Beyond that, and
+  when the general request limit is reached, the web server's own error can still appear.
+
 ## [0.166.0] - 2026-12-29
 
 ### Fixed
