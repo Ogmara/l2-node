@@ -61,7 +61,7 @@
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-use crate::network::reconcile::{append_within_byte_budget, envelope_wire_cost, MAX_RESPONSE_ENVELOPE_BYTES};
+use crate::network::reconcile::{append_within_byte_budget, envelope_wire_cost, load_content_for_sync, MAX_RESPONSE_ENVELOPE_BYTES};
 
 use crate::crypto::signing;
 use crate::storage::rocks::Storage;
@@ -357,6 +357,7 @@ pub fn dm_envelope_fit(storage: &Storage, wallet: &str, env_bytes: &[u8]) -> DmS
 ///    node's `USERS` rows may lag the chain);
 ///  * a full key scope (`key_scope_full` / "scope is full");
 ///  * a post-quantum refusal (l2-node 0.156.0, `is_pq_neutral_refusal`);
+///  * a message above the size limits (l2-node 0.163.0);
 ///  * a reaction whose target DM is not stored ("target message not
 ///    found");
 ///  * an envelope authored by a device (`ogd1…`) this node cannot resolve
@@ -377,6 +378,7 @@ pub fn is_neutral_dm_sync_refusal(storage: &Storage, env_bytes: &[u8], reason: &
         || reason.contains("key_scope_full")
         || reason.contains("scope is full")
         || reason.contains("target message not found")
+        || reason.starts_with(crate::messages::router::MESSAGE_TOO_LARGE_PREFIX)
         || crate::messages::router::is_pq_neutral_refusal(reason)
     {
         return true;
@@ -1022,7 +1024,7 @@ pub fn build_response(
             let raw = if storage.is_gdpr_erased(&msg_id) {
                 None
             } else {
-                storage.get_cf(schema::cf::MESSAGES, &msg_id).ok().flatten()
+                load_content_for_sync(storage, &msg_id)
             };
             // W5 (l2-node 0.151.0): page full by BYTES — stop before this row
             // (the cursor stays on the previous one).
@@ -1223,7 +1225,7 @@ fn device_delegation_envelope(storage: &Storage, wallet: &str, device: &str) -> 
             continue;
         };
         work += 1;
-        let Some(raw) = storage.get_cf(schema::cf::MESSAGES, &msg_id).ok().flatten() else {
+        let Some(raw) = load_content_for_sync(storage, &msg_id) else {
             continue;
         };
         let matches = rmp_serde::from_slice::<Envelope>(&raw)
@@ -1305,10 +1307,7 @@ fn synced_record_unit(
     // From here on the wallet HAS a current record: every early return
     // below withholds it.
     unit.withheld = true;
-    let Some((raw, env)) = storage
-        .get_cf(schema::cf::MESSAGES, &o.msg_id)
-        .ok()
-        .flatten()
+    let Some((raw, env)) = load_content_for_sync(storage, &o.msg_id)
         .and_then(|raw| rmp_serde::from_slice::<Envelope>(&raw).ok().map(|env| (raw, env)))
         .filter(|(_, env)| env.msg_type == want)
     else {
@@ -1446,10 +1445,7 @@ fn dm_key_unit(storage: &Storage, wallet: &str, convs: &[([u8; 32], Option<Strin
                             continue;
                         };
                         unit.work += 1;
-                        let original = storage
-                            .get_cf(schema::cf::MESSAGES, &msg_id)
-                            .ok()
-                            .flatten()
+                        let original = load_content_for_sync(storage, &msg_id)
                             .filter(|raw| {
                                 rmp_serde::from_slice::<Envelope>(raw)
                                     .is_ok_and(|e| e.msg_type == MessageType::ChannelKeyEnvelope)
@@ -1529,7 +1525,7 @@ pub(crate) fn dm_reaction_envelopes(storage: &Storage, conv_recent: &[[u8; 32]],
             let mut msg_id = [0u8; 32];
             msg_id.copy_from_slice(&key[40..72]);
             work += 2;
-            let Some(raw) = storage.get_cf(schema::cf::MESSAGES, &msg_id).ok().flatten() else {
+            let Some(raw) = load_content_for_sync(storage, &msg_id) else {
                 continue;
             };
             let Some(p) = rmp_serde::from_slice::<Envelope>(&raw)
@@ -1608,7 +1604,7 @@ fn dm_edit_delete_envelopes(
             }
             let mut msg_id = [0u8; 32];
             msg_id.copy_from_slice(&key[40..72]);
-            if let Ok(Some(raw)) = storage.get_cf(schema::cf::MESSAGES, &msg_id) {
+            if let Some(raw) = load_content_for_sync(storage, &msg_id) {
                 // D4: no edit/delete of a GDPR-erased DM (the request itself
                 // is indexed here too and is served).
                 if crate::network::reconcile::ride_along_target_erased(storage, &raw) {

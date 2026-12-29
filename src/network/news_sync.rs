@@ -15,7 +15,7 @@
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-use crate::network::reconcile::{append_within_byte_budget, envelope_wire_cost, MAX_RESPONSE_ENVELOPE_BYTES};
+use crate::network::reconcile::{append_within_byte_budget, envelope_wire_cost, load_content_for_sync, MAX_RESPONSE_ENVELOPE_BYTES};
 
 use crate::storage::rocks::Storage;
 use crate::storage::schema;
@@ -259,11 +259,7 @@ pub fn build_response_metered(
         let raw = if storage.is_gdpr_erased(&msg_id) {
             None
         } else {
-            storage
-                .get_cf(schema::cf::MESSAGES, &msg_id)
-                .ok()
-                .flatten()
-                .filter(|raw| is_backfillable(raw))
+            load_content_for_sync(storage, &msg_id).filter(|raw| is_backfillable(raw))
         };
         // W5 (l2-node 0.151.0): page full by BYTES — stop before consuming
         // this row; the next page resumes at it.
@@ -368,7 +364,7 @@ fn news_reaction_envelopes(storage: &Storage, min_ts: u64) -> (Vec<Vec<u8>>, u64
         }
         let mut msg_id = [0u8; 32];
         msg_id.copy_from_slice(&key[8..40]);
-        if let Ok(Some(raw)) = storage.get_cf(schema::cf::MESSAGES, &msg_id) {
+        if let Some(raw) = load_content_for_sync(storage, &msg_id) {
             if reaction_is_backfillable(storage, &raw)
                 && !crate::network::reconcile::ride_along_target_erased(storage, &raw)
             {
@@ -444,7 +440,7 @@ fn news_edit_delete_envelopes(storage: &Storage, min_ts: u64) -> (Vec<Vec<u8>>, 
         }
         let mut msg_id = [0u8; 32];
         msg_id.copy_from_slice(&key[8..40]);
-        if let Ok(Some(raw)) = storage.get_cf(schema::cf::MESSAGES, &msg_id) {
+        if let Some(raw) = load_content_for_sync(storage, &msg_id) {
             if edit_is_backfillable(storage, &raw)
                 && !crate::network::reconcile::ride_along_target_erased(storage, &raw)
             {
@@ -755,6 +751,49 @@ mod edit_delete_ride_along_tests {
             }
         }
         assert_eq!(total, 200, "every post delivered across byte-bounded pages");
+    }
+
+    /// Messages with an oversized payload stored before l2-node 0.163.0 are
+    /// skipped, padded ones served without the padding, and all others as before.
+    #[test]
+    fn oversized_stored_messages_do_not_hold_back_the_others() {
+        use crate::messages::envelope::Envelope;
+        use crate::messages::types::MessageType;
+        let dir = TempDir::new().unwrap();
+        let storage = Storage::open(dir.path()).unwrap();
+        let base_ts = 1_700_000_000_000u64;
+        let put = |msg_type: MessageType, n: u8, payload: Vec<u8>, relay_path: Vec<String>| {
+            let ts = base_ts + n as u64;
+            let env = Envelope {
+                version: crate::messages::envelope::PROTOCOL_VERSION,
+                msg_type,
+                msg_id: [n; 32],
+                author: "klv1author".to_string(),
+                timestamp: ts,
+                lamport_ts: 0,
+                payload,
+                signature: vec![],
+                relay_path,
+                sig_alg: None,
+                signer_pk: None,
+            };
+            let raw = rmp_serde::to_vec_named(&env).unwrap();
+            storage.put_cf(schema::cf::MESSAGES, &[n; 32], &raw).unwrap();
+            storage.put_cf(schema::cf::NEWS_FEED, &schema::encode_news_key(ts, &[n; 32]), &[]).unwrap();
+            raw
+        };
+        let big = 6 * 1024 * 1024;
+        let old = put(MessageType::NewsPost, 1, vec![0x80], vec![]);
+        put(MessageType::NewsRepost, 2, vec![0; big], vec![]);
+        let padded = put(MessageType::NewsPost, 3, vec![0x80], vec!["x".repeat(big)]);
+        let new = put(MessageType::NewsPost, 4, vec![0x80], vec![]);
+        let req = NewsSyncRequest { max_age_secs: u64::MAX, cursor: None, overlap_digest: vec![], round: 0 };
+        let resp = build_response(&storage, &req, MAX_ENVELOPES_PER_RESPONSE, base_ts + 10_000, u64::MAX);
+        let mut clean: Envelope = rmp_serde::from_slice(&padded).unwrap();
+        clean.relay_path.clear();
+        assert_eq!(resp.envelopes, [new, rmp_serde::to_vec_named(&clean).unwrap(), old]);
+        assert!(!resp.has_more);
+        assert!(load_content_for_sync(&storage, &[2; 32]).is_none());
     }
 }
 

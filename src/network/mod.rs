@@ -1860,10 +1860,12 @@ fn is_peer_stale(consecutive_losses: u32, threshold: u32) -> bool {
 /// completion. Fails safe: stored bytes that were re-encoded at ingest
 /// (snapshot import, a router re-encode) simply do not count.
 pub(crate) fn duplicate_is_verified(storage: &Storage, env_bytes: &[u8]) -> bool {
+    use crate::messages::validation::without_padding;
     let Ok(env) = rmp_serde::from_slice::<Envelope>(env_bytes) else {
         return false;
     };
-    matches!(storage.get_message(&env.msg_id), Ok(Some(stored)) if stored == env_bytes)
+    // Compared without padding, as it is stored and served (l2-node 0.163.0).
+    matches!(storage.get_message(&env.msg_id), Ok(Some(stored)) if without_padding(&stored) == without_padding(env_bytes))
 }
 
 /// Generic sync-protocol responder budget per `(peer, channel)` (l2-node
@@ -5474,8 +5476,7 @@ impl NetworkService {
                             // keys on every start; a wallet's run of those must not
                             // end the session before its later bindings arrive).
                             RouteResult::Rejected(ref reason)
-                                if crate::messages::router::is_enc_neutral_refusal(reason)
-                                    || reason == crate::messages::router::DEVICE_AUTHORED_DELEGATION_REASON =>
+                                if crate::messages::router::is_neutral_identity_sync_refusal(reason) =>
                             {
                                 admitted += 1;
                                 debug!(peer = %peer, wallet = %pending.wallet, reason = %reason, "identity-sync: envelope refused by policy (neutral)");
@@ -5729,6 +5730,7 @@ impl NetworkService {
                 let count = response.envelopes.len();
                 let mut admitted = 0usize;
                 let mut dropped = 0usize;
+                let mut too_large = 0usize;
                 // Security-audit follow-up on W9: see identity-sync's arm
                 // above for the full rationale — refuse to verify ANY
                 // envelope in a page that exceeds this protocol's own max
@@ -5771,7 +5773,12 @@ impl NetworkService {
                             }
                             RouteResult::Duplicate => admitted += 1,
                             RouteResult::Rejected(reason) | RouteResult::Invalid(reason) => {
-                                warn!(peer = %peer, reason = %reason, "news-sync: envelope rejected by router");
+                                too_large += usize::from(reason.starts_with(crate::messages::router::MESSAGE_TOO_LARGE_PREFIX));
+                                if crate::messages::router::is_neutral_sync_refusal(&reason) {
+                                    debug!(peer = %peer, reason = %reason, "news-sync: envelope refused by policy (neutral)");
+                                } else {
+                                    warn!(peer = %peer, reason = %reason, "news-sync: envelope rejected by router");
+                                }
                             }
                             // Key-epoch arbitration loss (0.143.0): a sync-path rejection.
                             RouteResult::KeyConflict(_) => {}
@@ -5788,10 +5795,12 @@ impl NetworkService {
                 // stop asking this peer for more once it's clearly not
                 // making progress, or unconditionally past a hard backstop.
                 let pages_fetched = pending.pages_fetched + 1;
+                // A node before 0.163.0 still serves oversized messages, so a page
+                // of them neither counts as progress nor against the peer.
                 let consecutive_unproductive_pages = if admitted > 0 {
                     0
                 } else {
-                    pending.consecutive_unproductive_pages + 1
+                    pending.consecutive_unproductive_pages + u32::from(too_large == 0)
                 };
                 if pages_fetched >= MAX_PAGES_PER_SESSION {
                     warn!(peer = %peer, pages_fetched, "news-sync: hit page-count backstop; stopping this session");

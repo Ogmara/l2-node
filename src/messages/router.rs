@@ -619,11 +619,19 @@ pub fn is_moderation_refusal(reason: &str) -> bool {
 /// stored (Step 7b3, l2-node 0.152.0).
 pub const REACTION_TARGET_UNKNOWN_PREFIX: &str = "reaction_target_unknown: ";
 
+/// Rejection-reason prefix of a message above the size limits (Step 4b1,
+/// l2-node 0.163.0). Older honest nodes accept and pass on such messages.
+pub const MESSAGE_TOO_LARGE_PREFIX: &str = "message_too_large: ";
+
 /// `true` for every sync-path refusal that is NEUTRAL for a requester's
 /// session evidence (neither progress nor taint): a ban / mute refusal
-/// (`is_moderation_refusal`) or a reaction to an unknown target.
+/// (`is_moderation_refusal`), a reaction to an unknown target or a message above
+/// the size limits.
 pub fn is_neutral_sync_refusal(reason: &str) -> bool {
-    is_moderation_refusal(reason) || reason.starts_with(REACTION_TARGET_UNKNOWN_PREFIX) || is_pq_neutral_refusal(reason)
+    is_moderation_refusal(reason)
+        || reason.starts_with(REACTION_TARGET_UNKNOWN_PREFIX)
+        || reason.starts_with(MESSAGE_TOO_LARGE_PREFIX)
+        || is_pq_neutral_refusal(reason)
 }
 
 /// `true` for the enc-key directory refusals an honest identity-sync peer can
@@ -633,6 +641,15 @@ pub fn is_enc_neutral_refusal(reason: &str) -> bool {
     is_pq_neutral_refusal(reason)
         || parse_key_envelope_rejection(reason)
             .is_some_and(|(code, _)| matches!(code, ENC_KEY_REVOKED_CODE | ENC_KEY_REVOCATIONS_FULL_CODE))
+}
+
+/// `true` for every refusal an honest identity-sync peer can cause: the ones of
+/// the enc-key directory, a delegation authored by a device and a message above
+/// the size limits (l2-node 0.163.0).
+pub fn is_neutral_identity_sync_refusal(reason: &str) -> bool {
+    is_enc_neutral_refusal(reason)
+        || reason == DEVICE_AUTHORED_DELEGATION_REASON
+        || reason.starts_with(MESSAGE_TOO_LARGE_PREFIX)
 }
 
 /// `true` for the post-quantum refusals an honest peer can cause on a sync
@@ -1143,8 +1160,11 @@ impl MessageRouter {
     /// identity, payload, dedup) still applies. Only the PAST side of the drift
     /// check is skipped: an envelope dated beyond the drift window into the
     /// future is rejected (l2-node 0.148.1, see Step 5b).
+    ///
+    /// Padding is removed first (l2-node 0.163.0): a node before that version may
+    /// hold and serve only the padded copy of a kick or a revocation.
     pub fn process_synced_message(&self, raw_bytes: &[u8]) -> RouteResult {
-        self.process_message_inner(raw_bytes, Ingress::Sync, None)
+        self.process_message_inner(&validation::without_padding(raw_bytes), Ingress::Sync, None)
     }
 
     /// Test-only: the SYNC pipeline at a fixed node clock.
@@ -1239,6 +1259,11 @@ impl MessageRouter {
                 envelope.msg_type
             ));
         }
+        // The real digest is not an envelope (`network::hot_topics`). `Rejected`,
+        // because nodes before 0.163.0 accept and pass on such an envelope.
+        if envelope.msg_type == MessageType::HotTopicsDigest {
+            return RouteResult::Rejected("HotTopicsDigest is not a valid envelope-pipeline message type".into());
+        }
 
         // Step 3: Check duplicate
         match self.storage.message_exists(&envelope.msg_id) {
@@ -1294,6 +1319,14 @@ impl MessageRouter {
             // `FailedSignatureSpike` alert.
             self.counters.inc_failed_signature_verifications();
             return RouteResult::Invalid(format!("signature verification failed: {}", e));
+        }
+
+        // Step 4b1 (l2-node 0.163.0): size limits, before validation and storage.
+        // Also for the envelope: it is stored as it came, and anybody can pad
+        // the parts the signature does not cover. A smaller copy of the same
+        // message is still accepted later, because nothing is remembered here.
+        if let Err(e) = validation::validate_size(envelope.msg_type, envelope.payload.len(), raw_bytes.len()) {
+            return RouteResult::Rejected(format!("{MESSAGE_TOO_LARGE_PREFIX}{e}"));
         }
 
         // Step 4b2 (l2-node 0.156.0, protocol §8.1.6): hybrid key-wrap shape
@@ -7931,6 +7964,10 @@ mod enc_supersede_tests {
         }
         assert!(!is_enc_neutral_refusal(&key_envelope_rejection("key_epoch_too_far", "x")));
         assert!(!is_enc_neutral_refusal("signature verification failed"));
+        assert!(is_neutral_identity_sync_refusal(&key_envelope_rejection(ENC_KEY_REVOKED_CODE, "x")));
+        assert!(is_neutral_identity_sync_refusal(DEVICE_AUTHORED_DELEGATION_REASON));
+        assert!(is_neutral_identity_sync_refusal(&format!("{MESSAGE_TOO_LARGE_PREFIX}x")));
+        assert!(!is_neutral_identity_sync_refusal("signature verification failed"));
     }
 
     /// Revoking an enc_pub retires its KEM key (§2.4): a v2 binding signed
@@ -11027,6 +11064,64 @@ mod edit_delete_type_correspondence_tests {
             signer_pk: None,
         };
         rmp_serde::to_vec_named(&envelope).unwrap()
+    }
+
+    /// Padding outside the signed parts leaves the signature valid (audit of
+    /// l2-node 0.163.0): the padded copy is refused, the clean one still accepted.
+    #[test]
+    fn a_padded_envelope_is_refused_and_does_not_block_the_clean_one() {
+        let (r, _dir) = router();
+        let sk = crypto::generate_keypair();
+        let author = crypto::pubkey_to_address(&sk.verifying_key()).unwrap();
+        let clean = signed(&sk, &author, MessageType::NewsPost, now_ms(), news_post_payload());
+        let max = 2 * news_post_payload().len() + validation::MAX_ENVELOPE_OVERHEAD;
+
+        let mut trailing = clean.clone();
+        trailing.resize(max + 1, 0);
+        let mut relayed: Envelope = rmp_serde::from_slice(&clean).unwrap();
+        relayed.relay_path = vec!["x".repeat(max)];
+        // One more entry in the map: a field no node knows.
+        let mut unknown = clean.clone();
+        unknown[0] += 1;
+        unknown.extend(rmp_serde::to_vec(&"x").unwrap());
+        unknown.extend(rmp_serde::to_vec(&"y".repeat(max)).unwrap());
+
+        for padded in [trailing, rmp_serde::to_vec_named(&relayed).unwrap(), unknown] {
+            assert!(rmp_serde::from_slice::<Envelope>(&padded).unwrap().validate_structure().is_ok());
+            for res in [r.process_message(&padded), r.process_gossip_message(&padded)] {
+                assert!(matches!(&res, RouteResult::Rejected(m) if is_neutral_sync_refusal(m)), "{res:?}");
+            }
+            // A sync removes the padding and stores the clean copy.
+            let (fresh, _fresh_dir) = router();
+            let res = fresh.process_synced_message(&padded);
+            assert!(matches!(res, RouteResult::Accepted { .. }), "{res:?}");
+            let id = rmp_serde::from_slice::<Envelope>(&clean).unwrap().msg_id;
+            let stored = fresh.storage.get_message(&id).unwrap().unwrap();
+            assert!(!validation::is_oversized(&stored));
+            assert!(crate::network::duplicate_is_verified(&fresh.storage, &padded));
+        }
+        // An oversized message with a wrong signature is still the peer's fault.
+        let mut forged: Envelope = rmp_serde::from_slice(&clean).unwrap();
+        forged.relay_path = vec!["x".repeat(max)];
+        forged.signature[0] ^= 1;
+        let res = r.process_gossip_message(&rmp_serde::to_vec_named(&forged).unwrap());
+        assert!(matches!(res, RouteResult::Invalid(_)), "{res:?}");
+        // As the WebSocket API passes it on: the payload as an array of integers.
+        let value: serde_json::Value = serde_json::to_value(rmp_serde::from_slice::<Envelope>(&clean).unwrap()).unwrap();
+        let clean = rmp_serde::to_vec(&value).unwrap();
+        assert!(matches!(r.process_message(&clean), RouteResult::Accepted { .. }));
+    }
+
+    /// Not `Invalid`: older nodes accept and pass on such an envelope.
+    #[test]
+    fn a_hot_topics_digest_is_not_an_envelope() {
+        let (r, _dir) = router();
+        let sk = crypto::generate_keypair();
+        let author = crypto::pubkey_to_address(&sk.verifying_key()).unwrap();
+        let raw = signed(&sk, &author, MessageType::HotTopicsDigest, now_ms(), vec![0x80]);
+        for res in [r.process_message(&raw), r.process_gossip_message(&raw)] {
+            assert!(matches!(res, RouteResult::Rejected(_)), "{res:?}");
+        }
     }
 
     /// The audit's own PoC shape: a `NewsEdit` whose `target_id` points at

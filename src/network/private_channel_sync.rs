@@ -436,7 +436,11 @@ fn wallet_device_envelopes(
         let Some(msg_id) = key.len().checked_sub(32).and_then(|at| <[u8; 32]>::try_from(&key[at..]).ok()) else {
             continue;
         };
-        let Some(raw) = storage.get_message(&msg_id).ok().flatten() else { continue };
+        let Some(raw) = super::reconcile::load_for_sync(storage, &msg_id) else { continue };
+        // Peers refuse such a delegation; there may be a good one. A revocation always counts.
+        if msg_type == MessageType::DeviceDelegation && crate::messages::validation::is_oversized(&raw) {
+            continue;
+        }
         let Ok(env) = rmp_serde::from_slice::<crate::messages::envelope::Envelope>(&raw) else { continue };
         if env.msg_type != msg_type {
             continue;
@@ -2018,11 +2022,7 @@ pub fn build_response_metered(
             after_msg_id: msg_id,
         });
 
-        let raw = match storage.get_message(&msg_id) {
-            Ok(Some(b)) => b,
-            Ok(None) => continue,
-            Err(_) => continue,
-        };
+        let Some(raw) = reconcile::load_content_for_sync(storage, &msg_id) else { continue };
         // Top-level `Envelope` decode only (never the inner `payload`
         // blob) — `timestamp` is a plain struct field, so this is safe
         // regardless of what the payload contains (encrypted or not).

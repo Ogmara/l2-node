@@ -94,6 +94,7 @@ use crate::network::budget::{BudgetMap, Gcra, Refusal};
 
 use crate::messages::envelope::Envelope;
 use crate::messages::types::MessageType;
+use crate::messages::validation::{is_oversized, without_padding};
 use crate::storage::rocks::Storage;
 use crate::storage::schema;
 
@@ -667,6 +668,11 @@ pub fn build_response_metered(
                 continue;
             }
         };
+        // As `load_content_for_sync`, but a storage error is logged above.
+        let raw = without_padding(&raw).into_owned();
+        if is_oversized(&raw) {
+            continue;
+        }
         let env: Envelope = match rmp_serde::from_slice(&raw) {
             Ok(e) => e,
             Err(_) => continue, // Stored bytes don't decode — skip.
@@ -798,7 +804,8 @@ impl ReconcileResponse {
 }
 
 /// Upper bound on the summed envelope bytes of one backfill response page
-/// (l2-node 0.151.0, audit W5) for reconcile, news-sync and dm-sync. The
+/// (l2-node 0.151.0, audit W5) for reconcile, news-sync, dm-sync and, since
+/// 0.163.0, identity-sync. The
 /// libp2p CBOR codec refuses a response above 10 MiB; keeping the summed
 /// worst-case wire cost of the envelopes (`envelope_wire_cost`) ≤ 8 MiB
 /// leaves room for the rest of the CBOR structure, so an honest page never
@@ -811,6 +818,22 @@ pub const MAX_RESPONSE_ENVELOPE_BYTES: usize = 8 * 1024 * 1024;
 /// length, plus an allowance for the array header and slot.
 pub fn envelope_wire_cost(raw: &[u8]) -> usize {
     raw.len().saturating_mul(2).saturating_add(16)
+}
+
+/// A stored envelope to serve in a sync, without padding (`without_padding`).
+pub(crate) fn load_for_sync(storage: &Storage, msg_id: &[u8; 32]) -> Option<Vec<u8>> {
+    storage.get_message(msg_id).ok().flatten().map(|raw| match without_padding(&raw) {
+        std::borrow::Cow::Owned(clean) => clean,
+        std::borrow::Cow::Borrowed(_) => raw,
+    })
+}
+
+/// [`load_for_sync`] for posts, messages, edits, deletes and reactions: `None` if
+/// the payload itself is above the size limits. Peers refuse such a message, and
+/// one of several MB does not fit in a response and would end every session there.
+/// Kicks and other metadata are not skipped, so that a missing one is noticed.
+pub(crate) fn load_content_for_sync(storage: &Storage, msg_id: &[u8; 32]) -> Option<Vec<u8>> {
+    load_for_sync(storage, msg_id).filter(|raw| !is_oversized(raw))
 }
 
 /// Append `items` (in order) to `envelopes` while the page stays within
@@ -1102,7 +1125,7 @@ pub(crate) fn channel_meta_ride_along(storage: &Storage, channel_id: u64, cap: u
     chosen.sort();
     let envelopes = chosen
         .into_iter()
-        .filter_map(|(_, _, id)| storage.get_message(&id).ok().flatten())
+        .filter_map(|(_, _, id)| load_for_sync(storage, &id))
         .collect();
     MetaRideAlong { envelopes, work }
 }
@@ -1201,7 +1224,7 @@ pub(crate) fn channel_meta_page_with(
     let mut bytes = 0usize;
     let mut last: Option<&crate::storage::rocks::MetaIndexRow> = None;
     for r in &rows {
-        if let Some(raw) = storage.get_message(&r.msg_id).ok().flatten() {
+        if let Some(raw) = load_for_sync(storage, &r.msg_id) {
             let cost = envelope_wire_cost(&raw);
             if !envelopes.is_empty() && bytes.saturating_add(cost) > max_bytes {
                 // Full by bytes: this row and the rest follow on the next
@@ -1352,7 +1375,7 @@ pub(crate) fn channel_bootstrap_envelopes(
         let mut candidates = rows
             .into_iter()
             .filter_map(|(key, _)| bootstrap_msg_id(&key))
-            .filter_map(|msg_id| storage.get_message(&msg_id).ok().flatten());
+            .filter_map(|msg_id| load_for_sync(storage, &msg_id));
         match &known_creator {
             // No fallback to earliest-wins here: `update_indexes` no
             // longer indexes a non-creator's competing create for a
@@ -1386,7 +1409,7 @@ pub(crate) fn channel_bootstrap_envelopes(
         rows.into_iter()
             .take(BOOTSTRAP_UPDATE_CAP)
             .filter_map(|(key, _)| bootstrap_msg_id(&key))
-            .filter_map(|msg_id| storage.get_message(&msg_id).ok().flatten())
+            .filter_map(|msg_id| load_for_sync(storage, &msg_id))
             .collect()
     };
 
@@ -1508,7 +1531,7 @@ pub(crate) fn channel_edit_delete_envelopes_metered(
         }
         let mut msg_id = [0u8; 32];
         msg_id.copy_from_slice(&key[16..48]);
-        if let Ok(Some(raw)) = storage.get_message(&msg_id) {
+        if let Some(raw) = load_content_for_sync(storage, &msg_id) {
             // D4: an edit (it carries the new plaintext) or delete of a
             // GDPR-erased message is not served — the original never is, so
             // the requester could not apply it anyway. The DeletionRequest
@@ -1575,7 +1598,7 @@ pub(crate) fn channel_reaction_envelopes_metered(
             break;
         }
         let Ok(msg_id) = <[u8; 32]>::try_from(&key[16..48]) else { continue };
-        if let Ok(Some(raw)) = storage.get_message(&msg_id) {
+        if let Some(raw) = load_content_for_sync(storage, &msg_id) {
             if ride_along_target_erased(storage, &raw) {
                 continue;
             }
@@ -2089,6 +2112,48 @@ mod edit_delete_ride_along_tests {
         assert!(got.starts_with(&[id(5), id(6), id(7)]));
         assert!(!p2.has_more);
         assert!(got.contains(&id(100)) && got.contains(&id(101)));
+    }
+
+    /// Copies padded before l2-node 0.163.0 are served without the padding: the
+    /// chat message and the kick. A message whose payload is too large is skipped,
+    /// also as the extra row that tells whether there is another page.
+    #[test]
+    fn padded_rows_are_served_clean_and_oversized_payloads_skipped() {
+        let (s, _d) = db();
+        let cid = 95u64;
+        let base = (NOW - DAY) * 1000;
+        for n in 0..4u32 {
+            put_chat_message(&s, cid, id(n), base + n as u64);
+        }
+        let change = |n: u32, f: &dyn Fn(&mut Envelope)| {
+            let raw = s.get_message(&id(n)).unwrap().unwrap();
+            let mut env: Envelope = rmp_serde::from_slice(&raw).unwrap();
+            f(&mut env);
+            s.put_cf(schema::cf::MESSAGES, &id(n), &rmp_serde::to_vec_named(&env).unwrap()).unwrap();
+            raw
+        };
+        let big = 6 * 1024 * 1024;
+        let clean = change(1, &|e| e.relay_path = vec!["x".repeat(big)]);
+        change(2, &|e| e.payload.resize(big, 0));
+        let p1 = build_response(&s, &window_req(cid, 30 * DAY, None), 2, NOW);
+        assert_eq!(msg_ids(&p1.envelopes), [id(0), id(1)]);
+        assert_eq!(p1.envelopes[1], clean);
+        assert!(p1.has_more);
+        let p2 = build_response(&s, &window_req(cid, 30 * DAY, p1.next_cursor), 2, NOW);
+        assert_eq!(msg_ids(&p2.envelopes), [id(3)]);
+        assert!(!p2.has_more);
+
+        put_chat_message(&s, 96, id(9), base);
+        let kick = change(9, &|e| {
+            e.msg_type = MessageType::ChannelKick;
+            e.relay_path = vec!["x".repeat(big)];
+        });
+        s.put_cf(schema::cf::CHANNEL_META_MSGS, &schema::encode_channel_meta_key(96, MessageType::ChannelKick as u8, base, &id(9)), &[]).unwrap();
+        let mut kick: Envelope = rmp_serde::from_slice(&kick).unwrap();
+        kick.msg_type = MessageType::ChannelKick;
+        let kick = rmp_serde::to_vec_named(&kick).unwrap();
+        assert_eq!(channel_meta_page(&s, 96, None, 10).envelopes, [kick.clone()]);
+        assert_eq!(channel_meta_ride_along(&s, 96, 10, true).envelopes, [kick]);
     }
 
     /// W5: ride-alongs stop at the byte budget instead of overflowing the

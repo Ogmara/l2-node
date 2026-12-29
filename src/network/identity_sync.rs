@@ -28,8 +28,10 @@
 //! filters by the requested scopes, so it never sends enc-key rows to it.
 
 use serde::{Deserialize, Serialize};
+use tracing::warn;
 
 use crate::messages::types::MessageType;
+use crate::network::reconcile::{envelope_wire_cost, load_for_sync, MAX_RESPONSE_ENVELOPE_BYTES};
 use crate::storage::rocks::Storage;
 use crate::storage::schema;
 
@@ -432,12 +434,44 @@ pub fn build_response_metered(
     let mut envelopes: Vec<Vec<u8>> = Vec::new();
     let mut next_cursor: Option<IdentityCursor> = None;
     let mut more_in_batch = false;
+    // Wire bytes of the page so far.
+    let mut bytes = 0usize;
 
     for (examined, (msg_type, ts, msg_id)) in rows.into_iter().enumerate() {
         // Page is full (or the scan cap is reached) — stop BEFORE consuming
         // this row so the next page resumes at it (cursor stays at the
         // previous row).
         if envelopes.len() >= max_envelopes || examined >= scan_cap {
+            more_in_batch = true;
+            break;
+        }
+
+        // Scope filter — never serve a type the caller didn't ask for.
+        // Identity envelopes are NEVER withheld for a GDPR erasure (l2-node
+        // 0.151.0, audit B1): hiding a wallet's own DeviceRevocation /
+        // DeviceEncRevoke would keep a revoked device or key alive on every
+        // fresh node. (`DELETION_REQUESTS` is not written for these types
+        // either; this is the second line.)
+        // Re-serve the ORIGINAL signed envelope; receiver re-validates it.
+        // A missing MESSAGES entry (shouldn't happen) just advances the cursor,
+        // and so does one whose payload is too large for any response (stored
+        // before 0.163.0; the wallet itself or, for a delegation, anybody made it).
+        let raw = if type_in_scopes(msg_type, request.scopes) {
+            load_for_sync(storage, &msg_id)
+                .filter(|raw| !(withhold_v2 && msg_type == MessageType::DeviceEncBinding as u8 && is_v2_binding(raw)))
+                .filter(|raw| {
+                    let fits = envelope_wire_cost(raw) <= MAX_RESPONSE_ENVELOPE_BYTES;
+                    if !fits {
+                        warn!(wallet = %subject, msg_type, msg_id = %hex::encode(msg_id), "identity-sync: envelope too large to serve");
+                    }
+                    fits
+                })
+        } else {
+            None
+        };
+        // Page is full by bytes (l2-node 0.163.0) — stop before this row, too.
+        let cost = raw.as_deref().map_or(0, envelope_wire_cost);
+        if bytes + cost > MAX_RESPONSE_ENVELOPE_BYTES {
             more_in_batch = true;
             break;
         }
@@ -450,22 +484,8 @@ pub fn build_response_metered(
             after_timestamp: ts,
             after_msg_id: msg_id,
         });
-
-        // Scope filter — never serve a type the caller didn't ask for.
-        if !type_in_scopes(msg_type, request.scopes) {
-            continue;
-        }
-        // Identity envelopes are NEVER withheld for a GDPR erasure (l2-node
-        // 0.151.0, audit B1): hiding a wallet's own DeviceRevocation /
-        // DeviceEncRevoke would keep a revoked device or key alive on every
-        // fresh node. (`DELETION_REQUESTS` is not written for these types
-        // either; this is the second line.)
-        // Re-serve the ORIGINAL signed envelope; receiver re-validates it.
-        // A missing MESSAGES entry (shouldn't happen) just advances the cursor.
-        if let Ok(Some(raw)) = storage.get_cf(schema::cf::MESSAGES, &msg_id) {
-            if withhold_v2 && msg_type == MessageType::DeviceEncBinding as u8 && is_v2_binding(&raw) {
-                continue;
-            }
+        if let Some(raw) = raw {
+            bytes += cost;
             envelopes.push(raw);
         }
     }
@@ -601,6 +621,44 @@ mod coverage_gap_tests {
         // Serve order: enc revokes first, then delegations/revocations.
         assert_eq!(resp.envelopes, vec![vec![2u8], vec![1u8]]);
         assert!(work >= 2);
+    }
+
+    /// Pages stop at the byte budget (l2-node 0.163.0), and a row too large for
+    /// any response does not hold back the rows after it.
+    #[test]
+    fn pages_are_bounded_by_bytes_and_deliver_every_row() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let storage = Storage::open(dir.path()).unwrap();
+        let wallet = "klv1manybytes";
+        for n in 0..10u8 {
+            let key = schema::encode_identity_envelope_key(wallet, MessageType::ProfileUpdate as u8, 100 + n as u64, &[n; 32]);
+            storage.put_cf(schema::cf::IDENTITY_ENVELOPES, &key, &[]).unwrap();
+            let len = if n == 4 { MAX_RESPONSE_ENVELOPE_BYTES } else { 1024 * 1024 };
+            storage.put_cf(schema::cf::MESSAGES, &[n; 32], &vec![n; len]).unwrap();
+        }
+        let mut req = IdentitySyncRequest {
+            wallet: wallet.to_string(),
+            scopes: SCOPE_ALL,
+            cursor: None,
+            overlap_digest: Vec::new(),
+            round: 0,
+            revision: 1,
+        };
+        let (mut got, mut pages) = (Vec::new(), 0);
+        loop {
+            let (resp, _) = build_response_metered(&storage, &req, 200);
+            assert!(resp.envelopes.iter().map(|e| envelope_wire_cost(e)).sum::<usize>() <= MAX_RESPONSE_ENVELOPE_BYTES);
+            got.extend(resp.envelopes.iter().map(|e| e[0]));
+            pages += 1;
+            assert!(pages < 10, "the session must end");
+            if !resp.has_more {
+                break;
+            }
+            req.cursor = resp.next_cursor;
+        }
+        got.sort_unstable();
+        assert_eq!(got, [0, 1, 2, 3, 5, 6, 7, 8, 9]);
+        assert_eq!(pages, 3);
     }
 
     /// W3: `DeviceEncRevoke` is served before any `DeviceEncBinding`, and

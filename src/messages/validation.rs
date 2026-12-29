@@ -2,6 +2,9 @@
 //!
 //! Enforces field constraints per the protocol spec (section 3).
 
+use std::borrow::Cow;
+
+use super::envelope::Envelope;
 use super::types::*;
 
 /// Maximum content length for chat messages (4096 chars).
@@ -98,6 +101,96 @@ pub const MAX_BUTTON_COMMAND: usize = 256;
 /// to leave headroom without approaching the
 /// transport ceiling.
 pub const MAX_CHAT_PAYLOAD_BYTES: usize = 64 * 1024;
+/// The same ceiling for `NewsPost` and `NewsEdit` (spec 01 §3.1.1). The largest
+/// legitimate one has 64 KiB of content, a title, tags and 20 attachments with
+/// long file names: about 86 KiB.
+pub const MAX_NEWS_PAYLOAD_BYTES: usize = 96 * 1024;
+/// The same ceiling for all types without their own (spec 01 §3.1.1).
+pub const MAX_PAYLOAD_BYTES: usize = 64 * 1024;
+/// Most bytes of an envelope besides its payload (spec 01 §3.1.1). Real ones need
+/// about 300. Small enough that nobody can pad somebody else's join or kick above
+/// `member_proofs::MAX_EVIDENCE_BYTES`.
+pub const MAX_ENVELOPE_OVERHEAD: usize = 4 * 1024;
+
+/// Ceiling on the raw payload of an incoming message, checked by
+/// [`validate_size`]. Deliberately not part of
+/// `deserialize_payload`, which also reads stored messages: a padded kick stored
+/// before 0.163.0 must stay readable, or its target counts as a member again.
+///
+/// The per-field checks do not bound every string, and the decoder skips fields
+/// it does not know, so without this a payload could have any size up to the
+/// transport's limit and was stored.
+///
+/// Binary fields may arrive as arrays of integers, up to two bytes per byte.
+pub fn max_payload_bytes(msg_type: MessageType) -> usize {
+    match msg_type {
+        MessageType::NewsPost | MessageType::NewsEdit => MAX_NEWS_PAYLOAD_BYTES,
+        MessageType::ChatMessage | MessageType::ChatEdit => MAX_CHAT_PAYLOAD_BYTES,
+        MessageType::ProfileUpdate => MAX_PROFILE_PAYLOAD_BYTES,
+        MessageType::SettingsSync => 2 * MAX_SETTINGS_SIZE + MAX_PAYLOAD_BYTES,
+        MessageType::KeyVaultSync => 2 * MAX_KEY_VAULT_SIZE + MAX_PAYLOAD_BYTES,
+        MessageType::KeyVaultSyncV2 => 2 * (MAX_KEY_VAULT_V2_SIZE + MAX_KEY_VAULT_V2_HEADER) + MAX_PAYLOAD_BYTES,
+        // An address and a key for each of up to 500 members.
+        MessageType::PrivateChannelKeyDistribution => {
+            MAX_KEY_DISTRIBUTION_MEMBERS * (2 * MAX_ENCRYPTED_KEY_SIZE + MAX_KLEVER_ADDRESS_LEN + 16) + MAX_PAYLOAD_BYTES
+        }
+        // The wallet's signature covers only the claim, not the whole payload, so
+        // anybody can pad a delegation. A real one has about 400 bytes.
+        MessageType::DeviceDelegation => 4 * 1024,
+        // Up to 2.8 KB with a post-quantum key.
+        MessageType::DeviceEncBinding | MessageType::DeviceEncRevoke => 16 * 1024,
+        // Lists the node's channels; gossip carries at most this.
+        MessageType::NodeAnnouncement => 256 * 1024,
+        _ => MAX_PAYLOAD_BYTES,
+    }
+}
+
+/// Check the size of a payload and of its whole stored envelope.
+///
+/// The signature covers neither unknown envelope fields nor `relay_path` nor
+/// bytes after the envelope, so anybody can pad somebody else's message there.
+pub fn validate_size(msg_type: MessageType, payload_len: usize, raw_len: usize) -> Result<(), String> {
+    let max = max_payload_bytes(msg_type);
+    if payload_len > max {
+        return Err(format!("{msg_type:?} payload has {payload_len} bytes (max {max})"));
+    }
+    // The payload itself may also arrive as an array of integers.
+    let max = 2 * payload_len + MAX_ENVELOPE_OVERHEAD;
+    if raw_len > max {
+        return Err(format!("envelope has {raw_len} bytes (max {max} for its payload)"));
+    }
+    Ok(())
+}
+
+/// `true` for an encoded envelope above the limits of [`validate_size`].
+pub fn is_oversized(raw: &[u8]) -> bool {
+    // Anything this small is within every limit.
+    raw.len() > MAX_ENVELOPE_OVERHEAD
+        && rmp_serde::from_slice::<Envelope>(raw)
+            .is_ok_and(|env| validate_size(env.msg_type, env.payload.len(), raw.len()).is_err())
+}
+
+/// The envelope without padding: an oversized one is encoded again without
+/// `relay_path`, unknown fields and bytes after it. The signature covers none of
+/// them, so it stays valid. Returned as it is if within the limits, or if the
+/// payload itself is too large.
+///
+/// For the sync paths: nodes before 0.163.0 stored padded copies, and skipping
+/// one would hide a kick or a revocation from the node that syncs.
+pub fn without_padding(raw: &[u8]) -> Cow<'_, [u8]> {
+    if !is_oversized(raw) {
+        return Cow::Borrowed(raw);
+    }
+    let clean = rmp_serde::from_slice::<Envelope>(raw).ok().and_then(|mut env| {
+        env.relay_path.clear();
+        rmp_serde::to_vec_named(&env).ok()
+    });
+    match clean {
+        Some(clean) if !is_oversized(&clean) => Cow::Owned(clean),
+        _ => Cow::Borrowed(raw),
+    }
+}
+
 /// Maximum reason length for kicks/bans (256 chars).
 pub const MAX_REASON: usize = 256;
 /// Maximum repost comment length (512 chars).
@@ -2875,6 +2968,190 @@ mod message_button_tests {
         let err = deserialize_payload(MessageType::ChatEdit, &oversized)
             .expect_err("oversized raw payload must be rejected");
         assert!(format!("{err}").contains("too large"));
+    }
+
+    /// The largest news payloads the per-field checks allow, with file names of
+    /// 255 three-byte characters.
+    fn largest_attachments() -> Vec<serde_json::Value> {
+        vec![
+            serde_json::json!({
+                "cid": "b".repeat(64), "mime_type": "m".repeat(80), "size_bytes": u64::MAX,
+                "filename": "\u{6587}".repeat(255), "thumbnail_cid": "b".repeat(64),
+            });
+            MAX_ATTACHMENTS
+        ]
+    }
+
+    fn largest_news_payloads() -> [(MessageType, serde_json::Value); 3] {
+        let attachments = largest_attachments();
+        let (title, tags) = ("t".repeat(MAX_NEWS_TITLE), vec!["g".repeat(MAX_TAG_LENGTH); MAX_NEWS_TAGS]);
+        let content = "c".repeat(MAX_NEWS_CONTENT);
+        [
+            (
+                MessageType::NewsPost,
+                serde_json::json!({
+                    "title": title, "content": content, "content_rating": "Explicit", "tags": tags,
+                    "attachments": attachments, "visibility": "Followers",
+                }),
+            ),
+            (
+                MessageType::NewsEdit,
+                serde_json::json!({
+                    "target_id": vec![255u8; 32], "channel_id": null, "content": content, "edited_at": u64::MAX,
+                    "title": title, "tags": tags, "attachments": attachments,
+                }),
+            ),
+            (
+                MessageType::NewsComment,
+                serde_json::json!({
+                    "post_id": vec![255u8; 32], "content": "c".repeat(MAX_CHAT_CONTENT), "reply_to": vec![255u8; 32],
+                    "mentions": vec!["k".repeat(MAX_KLEVER_ADDRESS_LEN); MAX_MENTIONS], "attachments": attachments,
+                }),
+            ),
+        ]
+    }
+
+    #[test]
+    fn the_largest_news_payloads_are_accepted() {
+        for (msg_type, payload) in largest_news_payloads() {
+            let bytes = rmp_serde::to_vec_named(&payload).unwrap();
+            let result = match deserialize_payload(msg_type, &bytes) {
+                Ok(DeserializedPayload::NewsPost(p)) => validate_news_post(&p),
+                Ok(DeserializedPayload::Edit(p)) => validate_news_edit(&p),
+                Ok(DeserializedPayload::NewsComment(p)) => validate_news_comment(&p),
+                other => panic!("{msg_type:?}, {} bytes: {:?}", bytes.len(), other.map(|_| ())),
+            };
+            assert!(result.is_ok(), "{msg_type:?}: {result:?}");
+            let size = validate_size(msg_type, bytes.len(), 2 * bytes.len() + 300);
+            assert!(size.is_ok(), "{size:?}");
+        }
+    }
+
+    /// The table of protocol spec §3.1.1, in numbers.
+    #[test]
+    fn the_limits_are_those_of_the_spec() {
+        for msg_type in (0..=u8::MAX).filter_map(MessageType::from_u8) {
+            let expected = match msg_type {
+                MessageType::NewsPost | MessageType::NewsEdit => 98_304,
+                MessageType::ProfileUpdate => 16_384,
+                MessageType::DeviceDelegation => 4_096,
+                MessageType::DeviceEncBinding | MessageType::DeviceEncRevoke => 16_384,
+                MessageType::SettingsSync => 2_162_688,
+                MessageType::KeyVaultSync => 4_259_840,
+                MessageType::KeyVaultSyncV2 => 4_390_912,
+                MessageType::PrivateChannelKeyDistribution => 364_536,
+                MessageType::NodeAnnouncement => 262_144,
+                _ => 65_536,
+            };
+            assert_eq!(max_payload_bytes(msg_type), expected, "{msg_type:?}");
+        }
+        assert_eq!(MAX_ENVELOPE_OVERHEAD, 4_096);
+    }
+
+    #[test]
+    fn payloads_of_every_type_are_limited_to_the_byte() {
+        for msg_type in (0..=u8::MAX).filter_map(MessageType::from_u8) {
+            let max = max_payload_bytes(msg_type);
+            assert!(validate_size(msg_type, max, 2 * max + MAX_ENVELOPE_OVERHEAD).is_ok());
+            assert!(validate_size(msg_type, max, 2 * max + MAX_ENVELOPE_OVERHEAD + 1).is_err());
+            assert!(validate_size(msg_type, max + 1, max + 200).is_err());
+        }
+    }
+
+    /// The largest vaults and key distributions, with binary fields as arrays.
+    #[test]
+    fn the_largest_binary_payloads_are_accepted() {
+        let bytes = |n: usize| serde_json::json!(vec![255u8; n]);
+        let attachments = largest_attachments();
+        let button = serde_json::json!({ "label": "l".repeat(MAX_BUTTON_LABEL), "command": "c".repeat(MAX_BUTTON_COMMAND) });
+        let row = serde_json::json!({ "buttons": vec![button; MAX_BUTTONS_TOTAL / MAX_BUTTON_ROWS] });
+        let buttons = vec![row; MAX_BUTTON_ROWS];
+        let member_keys: serde_json::Map<String, serde_json::Value> = (0..MAX_KEY_DISTRIBUTION_MEMBERS)
+            .map(|i| (format!("klv1{i:0>58}"), bytes(MAX_ENCRYPTED_KEY_SIZE)))
+            .collect();
+        for (msg_type, payload) in [
+            (
+                MessageType::SettingsSync,
+                serde_json::json!({
+                    "encrypted_settings": bytes(MAX_SETTINGS_SIZE), "nonce": bytes(12), "key_epoch": u64::MAX,
+                    "updated_at": u64::MAX,
+                }),
+            ),
+            (
+                MessageType::KeyVaultSync,
+                serde_json::json!({
+                    "encrypted_vault": bytes(MAX_KEY_VAULT_SIZE), "nonce": bytes(24), "format_version": 1,
+                    "updated_at": u64::MAX,
+                }),
+            ),
+            (
+                MessageType::KeyVaultSyncV2,
+                serde_json::json!({
+                    "header": bytes(MAX_KEY_VAULT_V2_HEADER), "encrypted_vault": bytes(MAX_KEY_VAULT_V2_SIZE),
+                    "nonce": bytes(24), "format_version": 2, "updated_at": u64::MAX,
+                }),
+            ),
+            (
+                MessageType::PrivateChannelKeyDistribution,
+                serde_json::json!({ "channel_id": u64::MAX, "epoch": u64::MAX, "member_keys": member_keys }),
+            ),
+            (
+                MessageType::DirectMessage,
+                serde_json::json!({
+                    "recipient": "k".repeat(MAX_KLEVER_ADDRESS_LEN), "conversation_id": bytes(32),
+                    "content": bytes(MAX_DM_CONTENT), "nonce": bytes(24), "key_epoch": u64::MAX,
+                    "reply_to": bytes(32), "attachments": attachments,
+                }),
+            ),
+            (
+                MessageType::ChatMessage,
+                serde_json::json!({
+                    "channel_id": u64::MAX, "content": "", "content_rating": "Explicit", "reply_to": bytes(32),
+                    "mentions": vec!["k".repeat(MAX_KLEVER_ADDRESS_LEN); MAX_MENTIONS], "attachments": attachments,
+                    "enc_content": bytes(MAX_CHAT_CIPHERTEXT), "enc_nonce": bytes(24), "key_epoch": u64::MAX,
+                    "buttons": buttons, "via_button": true,
+                }),
+            ),
+            (
+                MessageType::ChannelJoin,
+                serde_json::json!({ "channel_id": u64::MAX, "invite": bytes(MAX_JOIN_INVITE_BYTES) }),
+            ),
+            (
+                MessageType::DeviceEncBinding,
+                serde_json::json!({
+                    "device_id": "f".repeat(64), "enc_pub": "f".repeat(64), "kem_alg": 1, "kem_pub": "f".repeat(2432),
+                }),
+            ),
+            (
+                MessageType::DeviceDelegation,
+                serde_json::json!({
+                    "device_pub_key": "f".repeat(64), "expires_at": u64::MAX, "device_signature": "f".repeat(128),
+                    "permissions": {
+                        "can_send_messages": true, "can_create_channels": true, "can_update_profile": true,
+                    },
+                }),
+            ),
+        ] {
+            let raw = rmp_serde::to_vec_named(&payload).unwrap();
+            assert!(deserialize_payload(msg_type, &raw).is_ok(), "{msg_type:?}");
+            let size = validate_size(msg_type, raw.len(), 2 * raw.len() + 300);
+            assert!(size.is_ok(), "{size:?}");
+            // Nobody can pad somebody's join out of the membership proofs.
+            if msg_type == MessageType::ChannelJoin {
+                assert!(2 * raw.len() + MAX_ENVELOPE_OVERHEAD <= crate::api::member_proofs::MAX_EVIDENCE_BYTES);
+            }
+        }
+    }
+
+    /// Fields the node does not know pass the decoder and all per-field checks.
+    #[test]
+    fn news_payloads_padded_with_an_unknown_field_are_rejected() {
+        for (msg_type, mut payload) in largest_news_payloads() {
+            payload["x"] = "x".repeat(max_payload_bytes(msg_type)).into();
+            let bytes = rmp_serde::to_vec_named(&payload).unwrap();
+            assert!(deserialize_payload(msg_type, &bytes).is_ok());
+            assert!(validate_size(msg_type, bytes.len(), bytes.len() + 300).is_err(), "{msg_type:?}");
+        }
     }
 }
 

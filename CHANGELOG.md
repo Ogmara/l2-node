@@ -5,6 +5,28 @@ All notable changes to the Ogmara L2 node will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.163.0] - 2026-12-29
+
+### Security
+
+- **Messages have a size limit.** Only chat messages and profiles had one, and only for their payload. The checks of the
+  single fields left some of them out, such as attachment names, and ignored fields the node does not know. So one news
+  post, repost or reaction of 10 MB or more was accepted and stored. The signature does not cover all of an envelope, so
+  anybody could also pad somebody else's message. A stored news message of several MB kept other nodes from syncing the
+  news before it.
+  - The payload of a news post or its edit may have 96 KiB, that of most other types 64 KiB. Key vaults, synced settings
+    and key distributions have higher limits, device links a lower one of 4 KiB. The envelope around it may add as much
+    again plus 4 KiB. All limits are in protocol spec §3.1.1.
+  - The node refuses larger messages from clients with `400` and `message_too_large`. Nodes that pass them on are not
+    penalised. Larger messages that are already stored stay readable.
+  - Syncs remove such padding when they send or receive a stored message, so no kick or revocation gets lost. Posts,
+    messages, edits, deletes and reactions that are too large even without it are left out, and no longer keep other
+    nodes from syncing the messages around them.
+- **An answer of the identity sync has a size limit** of 8 MiB, like those of the other syncs. Larger ones failed.
+- **The node refuses `HotTopicsDigest` envelopes.** It stored them without any rate limit. The real digests are not
+  envelopes and work as before.
+- The WebSocket accepts messages up to 10 MiB, like the HTTP API. It was 64 MiB.
+
 ## [0.162.1] - 2026-12-27
 
 ### Security

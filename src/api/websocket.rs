@@ -150,7 +150,9 @@ pub async fn ws_authenticated(
     ws: WebSocketUpgrade,
     Extension(state): Extension<Arc<AppState>>,
 ) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_authenticated_ws(socket, state))
+    ws.max_message_size(super::MAX_REQUEST_BYTES)
+        .max_frame_size(super::MAX_REQUEST_BYTES)
+        .on_upgrade(move |socket| handle_authenticated_ws(socket, state))
 }
 
 async fn handle_authenticated_ws(socket: WebSocket, state: Arc<AppState>) {
@@ -407,7 +409,9 @@ pub async fn ws_public(
     ws: WebSocketUpgrade,
     Extension(state): Extension<Arc<AppState>>,
 ) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_public_ws(socket, state))
+    ws.max_message_size(super::MAX_REQUEST_BYTES)
+        .max_frame_size(super::MAX_REQUEST_BYTES)
+        .on_upgrade(move |socket| handle_public_ws(socket, state))
 }
 
 async fn handle_public_ws(socket: WebSocket, state: Arc<AppState>) {

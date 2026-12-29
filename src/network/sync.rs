@@ -163,7 +163,7 @@ fn fetch_channel_messages(
                 // Key format: (channel_id:8, lamport_ts:8, msg_id:32)
                 if key.len() >= 48 {
                     let msg_id: [u8; 32] = key[16..48].try_into().unwrap_or([0u8; 32]);
-                    if let Ok(Some(envelope_bytes)) = storage.get_message(&msg_id) {
+                    if let Some(envelope_bytes) = crate::network::reconcile::load_content_for_sync(storage, &msg_id) {
                         messages.push(envelope_bytes);
                     }
                 }

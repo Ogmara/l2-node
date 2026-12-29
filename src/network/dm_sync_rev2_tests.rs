@@ -893,6 +893,18 @@ fn unknown_sig_alg_is_refused_and_never_cached() {
     feed(&r, &genuine);
     assert!(s.get_key_vault_v2(&w.addr).unwrap().is_some());
 
+    // A message above the size limits is neutral, too (l2-node 0.163.0).
+    let padded = variant(&|e| e.relay_path = vec!["x".repeat(20_000)]);
+    let (fresh, fresh_s, _fresh_d) = router();
+    let RouteResult::Rejected(reason) = fresh.process_message(&padded) else { panic!("not refused") };
+    assert!(dm_sync::is_neutral_dm_sync_refusal(&fresh_s, &padded, &reason), "{reason}");
+    // One that is only padded is served, and accepted, without the padding.
+    feed(&fresh, &padded);
+    let stored = fresh_s.get_message(&id).unwrap().unwrap();
+    fresh_s.put_cf(crate::storage::schema::cf::MESSAGES, &id, &padded).unwrap();
+    let unit = dm_sync::head_unit(&fresh_s, &w.addr, &[], dm_sync::HEAD_STAGE_VAULT_V2);
+    assert_eq!((unit.envelopes, unit.withheld), (vec![stored], false));
+
     // Shapes a pre-0.156 node accepts (it ignores these fields) are never
     // Invalid here — a gossip Reject would score an honest older relayer
     // down (security audit 3C S1): `sig_alg = 0` and a stray `signer_pk` are

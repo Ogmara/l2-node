@@ -40,6 +40,10 @@ use crate::config::Config;
 
 use self::state::AppState;
 
+/// Largest HTTP request body and WebSocket message. A key vault needs up to about
+/// 8 MB, because the WebSocket carries it as JSON.
+pub(crate) const MAX_REQUEST_BYTES: usize = 10 * 1024 * 1024;
+
 /// Build and start the API server.
 pub async fn start_api_server(
     config: &Config,
@@ -458,7 +462,7 @@ fn build_router(config: &Config, app_state: Arc<AppState>) -> Router {
         err.into()
     };
 
-    // Compose all routes with body size limit (10 MB for media uploads)
+    // Compose all routes with body size limit
     let limited = Router::new()
         .merge(public_routes)
         .merge(optional_auth_routes)
@@ -466,7 +470,7 @@ fn build_router(config: &Config, app_state: Arc<AppState>) -> Router {
         .merge(pow_routes)
         .merge(ws_routes)
         .merge(admin_routes)
-        .layer(axum::extract::DefaultBodyLimit::max(10 * 1024 * 1024))
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_REQUEST_BYTES))
         .layer(GovernorLayer::new(governor_conf).error_handler(governor_error_handler));
 
     // `limited` is merged INTO the health router, not the other way round:
