@@ -33,13 +33,33 @@ fn encode_u64_minimal_hex(v: u64) -> String {
     }
 }
 
-/// Hex-encode a klv1... address as the 32-byte raw public key the VM
+/// Hex-encode a klv1... address as the 32 raw bytes the VM
 /// expects on the wire. Returns `None` if the address fails bech32
 /// decoding (caller should treat that as a programmer bug — wallet
 /// addresses entering this module should already have been validated).
 fn encode_address_hex(klv_address: &str) -> Option<String> {
-    let key = crate::crypto::address_to_verifying_key(klv_address).ok()?;
-    Some(hex::encode(key.as_bytes()))
+    // Any address, not only valid keys: contracts can be registered too.
+    crate::crypto::address_to_pubkey_bytes(klv_address).ok().map(hex::encode)
+}
+
+/// `Err` unless the contract itself answered, with a result or by refusing the
+/// call (`require!`, unknown function). Rate limits, gateway errors and failures
+/// of the VM say nothing about the state of the contract, so no caller may take
+/// them for "no", "none" or 0. Checked live on both networks (2026-12-29): an
+/// answer always has `data.data`, `null` after a refusal, and a refusal names
+/// its kind first.
+fn ensure_answered(func_name: &str, resp: &serde_json::Value) -> Result<()> {
+    let error = match resp.get("error") {
+        None | Some(serde_json::Value::Null) => "",
+        Some(e) => e.as_str().unwrap_or("error"),
+    };
+    let from_contract = error.is_empty()
+        || ["VMUserError", "VMFunctionNotFound"].iter().any(|kind| error.starts_with(kind));
+    if from_contract && resp.pointer("/data/data").is_some() {
+        return Ok(());
+    }
+    let shown: String = error.chars().take(200).collect();
+    anyhow::bail!("{func_name}: no answer from the contract: {shown}")
 }
 
 /// Run a single `/vm/hex` query with the standard Klever JSON shape
@@ -66,6 +86,7 @@ async fn vm_hex_call(
         .json()
         .await
         .with_context(|| format!("decoding /vm/hex response for {}", func_name))?;
+    ensure_answered(func_name, &resp)?;
 
     let error = resp
         .get("error")
@@ -137,6 +158,7 @@ async fn vm_query_multi(
         .json()
         .await
         .with_context(|| format!("decoding /vm/query response for {}", func_name))?;
+    ensure_answered(func_name, &resp)?;
 
     // Two sources of error:
     //   1. Top-level `.error` (transport / endpoint failure)
@@ -827,7 +849,8 @@ pub async fn is_node_paused(
     Ok(matches!(resp.data.as_str(), "01"))
 }
 
-/// Returns the published multiaddr list for `address`. Empty result
+/// Returns the published multiaddr list for `address`. `Err` when the RPC
+/// did not ask the contract (e.g. a rate limit). Empty result
 /// means the operator has not published (the registration may still
 /// be active; this view answers `getNodeMetadata`, not "is registered").
 ///
@@ -872,11 +895,10 @@ pub async fn get_node_metadata(
     // multiaddr strings as ASCII bytes, so each item IS the multiaddr
     // string in bytes.
     let mut out = Vec::with_capacity(resp.items.len());
-    for bytes in resp.items {
-        let s = String::from_utf8(bytes)
-            .context("getNodeMetadata entry is not valid UTF-8")?;
-        out.push(s);
-    }
+    // The contract accepts any bytes. An entry that is no text is no address,
+    // and must not count as a failed read: several callers discard a whole
+    // round then, so one operator could stop them for good.
+    out.extend(resp.items.into_iter().filter_map(|bytes| String::from_utf8(bytes).ok()));
     Ok(out)
 }
 
@@ -895,10 +917,10 @@ pub struct ActiveNode {
 /// Returns a paginated list of active nodes (registered + not paused)
 /// from the SC. `limit` is hard-capped at 64 by the SC; passing > 64
 /// will trigger a `require!` failure (treated as empty result here).
+/// `Err` when the RPC did not ask the contract (e.g. a rate limit).
 ///
-/// Drives `network::sc_discovery` cold-start bootstrap (spec 13 §4.3)
-/// and the `bootstrap-candidates` REST endpoint.
-pub async fn get_active_nodes(
+/// One page. Callers that need the registry use [`list_active_nodes`].
+async fn get_active_nodes(
     http: &reqwest::Client,
     klever_node_url: &str,
     contract_address: &str,
@@ -934,19 +956,7 @@ pub async fn get_active_nodes(
 
     let mut out = Vec::with_capacity(resp.items.len() / 2);
     for pair in resp.items.chunks_exact(2) {
-        let addr_bytes = &pair[0];
-        if addr_bytes.len() != 32 {
-            anyhow::bail!(
-                "getActiveNodes address has wrong length: got {}, expected 32",
-                addr_bytes.len()
-            );
-        }
-        let mut key = [0u8; 32];
-        key.copy_from_slice(addr_bytes);
-        let verifying_key = ed25519_dalek::VerifyingKey::from_bytes(&key)
-            .context("decoding getActiveNodes Ed25519 pubkey from raw bytes")?;
-        let address = crate::crypto::pubkey_to_address(&verifying_key)
-            .context("encoding getActiveNodes address as bech32")?;
+        let address = decode_address_bytes("getActiveNodes", &pair[0])?;
         let last_anchor_at = decode_u64_be_bytes(&pair[1]);
         out.push(ActiveNode {
             address,
@@ -954,6 +964,68 @@ pub async fn get_active_nodes(
         });
     }
     Ok(out)
+}
+
+/// Page size of `getActiveNodes`; the contract's own maximum.
+const ACTIVE_NODES_PAGE: u32 = 64;
+/// Registered nodes looked at in one read of the registry, at most.
+const ACTIVE_NODES_SCAN_MAX: u32 = 64 * 32;
+/// `getNodeMetadata` calls in flight at a time.
+const METADATA_CONCURRENCY: usize = 8;
+
+/// All active nodes whose last anchor is not older than `min_anchor_at`
+/// (0: all, also those that never anchored). `Err` if any page can't be read:
+/// part of the list must not pass for all of it.
+pub async fn list_active_nodes(
+    http: &reqwest::Client,
+    klever_node_url: &str,
+    contract_address: &str,
+    min_anchor_at: u64,
+) -> Result<Vec<ActiveNode>> {
+    let mut out = Vec::new();
+    let mut offset = 0;
+    while offset < ACTIVE_NODES_SCAN_MAX {
+        let page =
+            get_active_nodes(http, klever_node_url, contract_address, offset, ACTIVE_NODES_PAGE)
+                .await?;
+        let last = (page.len() as u32) < ACTIVE_NODES_PAGE;
+        out.extend(page.into_iter().filter(|n| n.last_anchor_at >= min_anchor_at));
+        if last {
+            break;
+        }
+        offset += ACTIVE_NODES_PAGE;
+    }
+    Ok(out)
+}
+
+/// The published addresses of `nodes`, in the same order, read several at a
+/// time. Those not read before `deadline` are `Err`.
+pub async fn get_metadata_of(
+    http: &reqwest::Client,
+    klever_node_url: &str,
+    contract_address: &str,
+    nodes: Vec<ActiveNode>,
+    deadline: std::time::Instant,
+) -> Vec<(ActiveNode, Result<Vec<String>>)> {
+    use futures::StreamExt;
+    let deadline = tokio::time::Instant::from_std(deadline);
+    futures::stream::iter(nodes)
+        .map(|node| async move {
+            // `timeout_at` polls the call first, so without this check every
+            // late one would still send its request.
+            let read = if tokio::time::Instant::now() >= deadline {
+                Err(anyhow::anyhow!("no time left"))
+            } else {
+                let call = get_node_metadata(http, klever_node_url, contract_address, &node.address);
+                tokio::time::timeout_at(deadline, call)
+                    .await
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("no time left")))
+            };
+            (node, read)
+        })
+        .buffered(METADATA_CONCURRENCY)
+        .collect()
+        .await
 }
 
 // ── Governance views (governance-dashboard-plan.md Phase 5) ─────────
@@ -979,7 +1051,7 @@ pub async fn get_active_nodes(
 pub struct ProposalSummary {
     pub id: u64,
     /// bech32 klv1... address, decoded via the same raw-bytes →
-    /// `VerifyingKey` → `pubkey_to_address` path `get_active_nodes` uses.
+    /// `decode_address_bytes` path `get_active_nodes` uses.
     pub proposer: String,
     /// Attacker-influenced: any registered user/node can set this
     /// (up to 512 bytes, SC-enforced) via `createProposal`/
@@ -1042,10 +1114,9 @@ fn decode_bool_bytes(bytes: &[u8]) -> bool {
     !bytes.is_empty() && bytes[0] != 0
 }
 
-/// 32 raw bytes → bech32 klv1... address. Same two calls
-/// `get_active_nodes` already makes inline (kept as a named helper here
-/// since a governance list response decodes a proposer address in
-/// EVERY row of a page, not just once per call).
+/// 32 raw bytes → bech32 klv1... address. Not checked to be an Ed25519 key:
+/// a contract can register or propose as well, and its address often is none.
+/// One such entry must not make the whole list unreadable.
 fn decode_address_bytes(func_name: &str, bytes: &[u8]) -> Result<String> {
     if bytes.len() != 32 {
         anyhow::bail!(
@@ -1054,11 +1125,9 @@ fn decode_address_bytes(func_name: &str, bytes: &[u8]) -> Result<String> {
             bytes.len()
         );
     }
-    let mut key = [0u8; 32];
-    key.copy_from_slice(bytes);
-    let verifying_key = ed25519_dalek::VerifyingKey::from_bytes(&key)
-        .with_context(|| format!("decoding {} Ed25519 pubkey from raw bytes", func_name))?;
-    crate::crypto::pubkey_to_address(&verifying_key)
+    let mut raw = [0u8; 32];
+    raw.copy_from_slice(bytes);
+    crate::crypto::address_from_bytes(&raw)
         .with_context(|| format!("encoding {} address as bech32", func_name))
 }
 
@@ -2758,5 +2827,170 @@ mod final_anchor_tests {
         // provisional canonical answer.
         let h = D;
         assert_eq!(final_at(h + 10, true, h).await.as_deref(), Some(FINAL));
+    }
+}
+
+#[cfg(test)]
+mod hostile_registry_tests {
+    //! What any registered address can put into the registry (l2-node 0.165.0).
+    use super::*;
+    use base64::Engine;
+
+    async fn rpc(items: &[&[u8]]) -> String {
+        let items: Vec<String> =
+            items.iter().map(|i| base64::engine::general_purpose::STANDARD.encode(i)).collect();
+        let body = serde_json::json!({ "error": "", "data": { "data": {
+            "returnCode": "Ok", "returnData": items }}});
+        let app = axum::Router::new()
+            .route("/vm/query", axum::routing::post(move || async move { axum::Json(body) }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        url
+    }
+
+    #[tokio::test]
+    async fn a_registered_contract_does_not_hide_the_other_nodes() {
+        // A contract address that is no point on the curve.
+        let contract = (0u8..=255)
+            .map(|b| {
+                let mut a = [0u8; 32];
+                (a[8], a[31]) = (5, 1);
+                a[12] = b;
+                a
+            })
+            .find(|a| ed25519_dalek::VerifyingKey::from_bytes(a).is_err())
+            .unwrap();
+        let wallet = ed25519_dalek::SigningKey::from_bytes(&[7; 32]).verifying_key();
+        let url = rpc(&[&contract, &[1], wallet.as_bytes(), &[2]]).await;
+        let nodes = get_active_nodes(&reqwest::Client::new(), &url, "klv1c", 0, 64).await.unwrap();
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(crate::crypto::address_to_pubkey_bytes(&nodes[0].address).unwrap(), contract);
+        assert_eq!(nodes[1].address, crate::crypto::pubkey_to_address(&wallet).unwrap());
+    }
+
+    /// Every shape seen or expected from the RPC, and whether the contract spoke.
+    #[test]
+    fn only_the_contract_can_say_no() {
+        let answered = |body: &str| ensure_answered("x", &serde_json::from_str(body).unwrap()).is_ok();
+        for yes in [
+            r#"{"data":{"data":""},"error":"","code":"successful"}"#,
+            r#"{"data":{"data":null},"error":"VMUserError:User not found no return data","code":"successful"}"#,
+            r#"{"data":{"data":null},"error":"VMFunctionNotFound:invalid function (not found) no return data"}"#,
+            r#"{"data":{"data":{"returnData":null,"returnCode":"VMUserError"}},"error":"VMUserError:x"}"#,
+            r#"{"data":{"data":"01"}}"#,
+        ] {
+            assert!(answered(yes), "{yes}");
+        }
+        for no in [
+            r#"{"error":"too many requests"}"#,
+            r#"{"message":"slow down"}"#,
+            r#"{"data":null,"error":"doGetVMValue: not a valid address","code":"bad_request"}"#,
+            r#"{"data":{"data":null},"error":"VMExecutionFailed:timeout"}"#,
+            r#"{"data":{"data":null},"error":{"code":429}}"#,
+            r#"{"data":{},"error":""}"#,
+            "{}", "[]", "null",
+        ] {
+            assert!(!answered(no), "{no}");
+        }
+    }
+
+    /// A registry of `count` nodes; the page at `refuse_at` gets a rate limit,
+    /// and every `getNodeMetadata` takes `delay`.
+    async fn registry(count: u8, refuse_at: Option<u64>, delay: std::time::Duration) -> String {
+        let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+        let app = axum::Router::new().route("/vm/query", axum::routing::post(
+            move |axum::Json(q): axum::Json<serde_json::Value>| async move {
+                let answer = |items: Vec<String>| serde_json::json!({ "error": "", "data": { "data": {
+                    "returnCode": "Ok", "returnData": items }}});
+                if q["funcName"] == "getNodeMetadata" {
+                    tokio::time::sleep(delay).await;
+                    let owner = q["args"][0].as_str().unwrap().to_string();
+                    return axum::Json(answer(vec![b64(owner.as_bytes())]));
+                }
+                let offset = u64::from_str_radix(q["args"][0].as_str().unwrap(), 16).unwrap_or(0);
+                if refuse_at == Some(offset) {
+                    return axum::Json(serde_json::json!({ "error": "too many requests" }));
+                }
+                let page = (offset..(count as u64).min(offset + 64))
+                    .flat_map(|i| [b64(&[i as u8; 32]), b64(&[i as u8])])
+                    .collect();
+                axum::Json(answer(page))
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        url
+    }
+
+    #[tokio::test]
+    async fn the_whole_registry_is_listed_or_nothing() {
+        let http = reqwest::Client::new();
+        let none = std::time::Duration::ZERO;
+        for count in [0u8, 63, 64, 65, 128, 150] {
+            let url = registry(count, None, none).await;
+            let all = list_active_nodes(&http, &url, "klv1c", 0).await.unwrap();
+            assert_eq!(all.len(), count as usize);
+        }
+        // The stale ones on the first pages take no space from later ones.
+        let url = registry(150, None, none).await;
+        assert_eq!(list_active_nodes(&http, &url, "klv1c", 140).await.unwrap().len(), 10);
+        let url = registry(150, Some(64), none).await;
+        assert!(list_active_nodes(&http, &url, "klv1c", 0).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn addresses_are_read_in_parallel_and_until_the_deadline() {
+        let http = reqwest::Client::new();
+        let delay = std::time::Duration::from_millis(200);
+        let url = registry(40, None, delay).await;
+        let nodes = list_active_nodes(&http, &url, "klv1c", 0).await.unwrap();
+        let start = std::time::Instant::now();
+        let read = get_metadata_of(&http, &url, "klv1c", nodes.clone(), start + delay * 100).await;
+        assert!(start.elapsed() < delay * 20, "one after another would take {:?}", delay * 40);
+        for (node, addrs) in &read {
+            // Each answer belongs to its node.
+            assert_eq!(addrs.as_ref().unwrap()[0], encode_address_hex(&node.address).unwrap());
+        }
+        // Too short for all: what was read counts, the rest is unknown.
+        let start = std::time::Instant::now();
+        let read = get_metadata_of(&http, &url, "klv1c", nodes, start + delay * 5 / 2).await;
+        assert!(start.elapsed() < delay * 5);
+        let known = read.iter().filter(|(_, r)| r.is_ok()).count();
+        assert!((1..40).contains(&known), "{known}");
+        assert_eq!(read.len(), 40);
+    }
+
+    /// Read-only, against the real contracts:
+    /// `cargo test --bins -- --ignored --nocapture registry_reads_work_against_the_live`
+    #[tokio::test]
+    #[ignore = "needs the network"]
+    async fn registry_reads_work_against_the_live_contracts() {
+        let http = reqwest::Client::new();
+        for (url, contract) in [
+            ("https://node.testnet.klever.org", "klv1qqqqqqqqqqqqqpgq0ja2j7xwz843ryfsk9vlz6xzsaak590h6pgq7nwr02"),
+            ("https://node.mainnet.klever.org", "klv1qqqqqqqqqqqqqpgq8c9yag9vuc2pe64fwvqsq9e8ul8w5zuglf5qfgh7z3"),
+        ] {
+            let nodes = list_active_nodes(&http, url, contract, 0).await.unwrap();
+            assert!(!nodes.is_empty());
+            let first = nodes[0].address.clone();
+            assert!(is_node_registered(&http, url, contract, &first).await.unwrap());
+            let stranger = crate::crypto::address_from_bytes(&[1; 32]).unwrap();
+            assert!(!is_node_registered(&http, url, contract, &stranger).await.unwrap());
+            assert_eq!(get_user_pub_key(&http, url, contract, &stranger).await.unwrap(), None);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
+            for (node, addrs) in get_metadata_of(&http, url, contract, nodes, deadline).await {
+                println!("{url} {} {} {:?}", node.address, node.last_anchor_at, addrs.unwrap());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn published_bytes_that_are_no_text_are_skipped() {
+        let url = rpc(&[&[0xff, 0xfe], b"/dns4/a.example.org/tcp/1"]).await;
+        let owner = crate::crypto::address_from_bytes(&[7; 32]).unwrap();
+        let got = get_node_metadata(&reqwest::Client::new(), &url, "klv1c", &owner).await.unwrap();
+        assert_eq!(got, ["/dns4/a.example.org/tcp/1"]);
     }
 }

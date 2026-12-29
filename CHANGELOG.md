@@ -5,6 +5,57 @@ All notable changes to the Ogmara L2 node will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.165.0] - 2026-12-29
+
+### Security
+
+- **One registered address can no longer stop the other nodes from reading the registry or finding peers.** Anybody who pays the
+  registration fee could do this in three ways:
+  - Contracts can register too, and about half of all possible contract addresses are no valid keys. A single such entry
+    made the whole list unreadable, and with it the peer search of every node.
+  - Every newly published peer ID got a further row in the list of known peers, though nobody checks that such a peer
+    exists. By changing it again and again, one operator could fill that list within days, and restarted nodes found
+    nobody. Now each operator has one row. If two operators name the same peer, the one listed first in the registry counts.
+  - One published address that is not text kept all nodes from renewing the list of nodes trusted for Hot Topics.
+
+### Added
+
+- **A node with a separate anchoring wallet proves that both belong together.** The registry lists the wallet and not
+  the node, so clients could not check the node's ID against it. `GET /api/v1/network/identity` now has `anchor_wallet`
+  with a statement signed by both keys (spec 12 §4.5). It is `null` for nodes that anchor with their identity key. The
+  wallet signs once at the start. Operators don't have to do anything.
+
+### Fixed
+
+- **`verified_on_chain` is only true for peers the contract names.** `GET /api/v1/network/presence` also reported it for
+  every peer the node had been connected to or had in `bootstrap_nodes`, registered or not.
+- The flag no longer depends on whether somebody asked for `bootstrap-candidates` before. A presence request renews
+  an outdated answer in the background, and a failed read of the registry keeps the last good one for up to an hour.
+- **An error of the Klever RPC is no longer taken for an answer of the contract.** An error such as "too many requests"
+  counted as "no", "none" or 0 in every read of the contract. Now it is a failed read, and the node keeps what it knew
+  and tries again. Among other things, during such an error:
+  - the registry seemed to be empty, which stopped the peer search;
+  - a genuine public channel could be marked as unknown to the contract;
+  - an anchor that was still being contested could be judged too early;
+  - the automatic execution of governance proposals could skip some of them for good.
+- **The dashboard says when it doesn't know.** If Klever does not answer, it shows "Registration status unknown" and
+  "Status unknown" for voting. Before, it said "Not registered" and offered a paid registration.
+- **With a separate anchoring wallet, the dashboard shows that wallet.** Registration, published addresses, pause and
+  balance (also for the low-balance alert) were those of the node's identity address. So such a node seemed to be not
+  registered, and the dashboard offered to register the wrong wallet.
+- **Large registries can be read.** The node asked for the addresses one after another and gave up after 30 seconds, which
+  is about 100 nodes. It now reads 8 at a time, and if the time is still too short, it keeps what it got and reads the
+  others the next time. Nodes that no longer anchor don't take the place of active ones any more.
+- **A node with fewer than two peers keeps trying the ones it knows**, up to 64 at a time in random order, every two
+  minutes. Before, it tried the same 64 once at the start.
+- Channels created by a contract whose address is not a valid key are now part of the anchored state. Before, they kept a new
+  node from anchoring at all. If there is such a channel, nodes with 0.164.0 and 0.165.0 compute different state roots, so
+  **update your nodes at about the same time.**
+- After a failed read of the registry the media fallback waits a minute before it asks again.
+- `bootstrap-candidates` says so (`source_note`) and tries again after a minute when no addresses could be read at all.
+- A node's own presence record can be `verified_on_chain`, and a node with a separate anchoring wallet no longer lists
+  itself in `bootstrap-candidates`.
+
 ## [0.164.0] - 2026-12-29
 
 ### Security

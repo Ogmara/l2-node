@@ -350,11 +350,10 @@ pub async fn node_registration(
         crate::chain::sc_views::get_node_registered_at(http, &klever_node_url, &contract_address, &wallet),
     );
 
-    // `registered` defaults to false on RPC error — surfacing it as
-    // null here would confuse the action-area state machine. The
-    // operator sees "Status unknown" via the dedicated error field.
-    let registered = registered_res.unwrap_or(false);
-    let registered_at = registered_at_res.unwrap_or(0);
+    // `null` when it could not be read. The dashboard then shows "Status
+    // unknown" and offers neither registering, which would send a second
+    // paid transaction, nor unregistering.
+    let registered = registered_res.ok();
 
     // Source classification — drives the dashboard's action-area branch:
     //   "v3"     → in the permissionless registry; unregister works.
@@ -369,11 +368,15 @@ pub async fn node_registration(
     //              correctly; remove in v0.45.0 alongside the dashboard
     //              State B′ cleanup.
     //   "none"   → not registered anywhere; show the register CTA.
-    let registration_source = match (registered, registered_at) {
-        (true, n) if n > 0 => "v3",
-        (true, _)          => "legacy",
-        (false, _)         => "none",
+    //   "unknown" → `isNodeRegistered` could not be read.
+    // An unreadable timestamp is no sign of "legacy".
+    let registration_source = match (registered, registered_at_res.as_ref().ok()) {
+        (None, _) => "unknown",
+        (Some(false), _) => "none",
+        (Some(true), Some(0)) => "legacy",
+        (Some(true), _) => "v3",
     };
+    let registered_at = registered_at_res.unwrap_or(0);
 
     // `null` for unavailable so the dashboard can render a "—" rather
     // than misreporting as 0 (which would falsely trigger the
@@ -1607,10 +1610,11 @@ async fn governance_list_response(
                 .into_response();
         }
     };
-    // Total count is a courtesy for pagination UI — if the count view
-    // fails independently of the list view (unlikely, same RPC), fall
-    // back to the page length rather than failing the whole request.
-    let total = count_result.unwrap_or(rows.len() as u64);
+    // Total count is a courtesy for pagination UI: if only the count view
+    // fails, the page is still useful. `null` says that the total is unknown.
+    let total = count_result
+        .inspect_err(|e| tracing::warn!(error = %e, node_track, "governance proposal count failed"))
+        .ok();
 
     let now = now_unix();
     let proposals: Vec<serde_json::Value> = rows
@@ -1753,20 +1757,18 @@ pub async fn governance_node_wallet_status(
     // Reuses the SAME is_node_registered/is_node_paused wrappers
     // already used for the anchoring-registration/pause-status
     // handlers above — "is this wallet a registered, active node" is
-    // one concept, not a governance-specific reimplementation. `Err`
-    // (transport failure) degrades to "not active" rather than
-    // failing the whole response — the dashboard shows a disabled
-    // vote button with the RPC error still surfaced via the fields
-    // above being present-but-false, matching this file's existing
-    // "null/false on RPC failure, never a falsely-confident answer to
-    // the wrong side" convention used elsewhere (e.g. `node_metadata`).
-    let is_registered = crate::chain::sc_views::is_node_registered(http, url, addr, &wallet)
-        .await
-        .unwrap_or(false);
-    let is_paused = crate::chain::sc_views::is_node_paused(http, url, addr, &wallet)
-        .await
-        .unwrap_or(false);
-    let is_active = is_registered && !is_paused;
+    // one concept, not a governance-specific reimplementation. What could
+    // not be read is `null`, never `false`: "unknown" is not "not registered".
+    let (is_registered, is_paused) = tokio::join!(
+        crate::chain::sc_views::is_node_registered(http, url, addr, &wallet),
+        crate::chain::sc_views::is_node_paused(http, url, addr, &wallet),
+    );
+    let is_registered = is_registered.ok();
+    let is_active = match (is_registered, is_paused.ok()) {
+        (Some(false), _) | (_, Some(true)) => Some(false),
+        (Some(true), Some(false)) => Some(true),
+        _ => None,
+    };
 
     // Defensive cap mirrors this file's other bounded-input-list
     // conventions (e.g. `get_node_metadata`'s MAX_RETURNED_ENTRIES) —
@@ -1793,7 +1795,7 @@ pub async fn governance_node_wallet_status(
     .await;
     let mut votes = serde_json::Map::with_capacity(ids.len());
     for (id, result) in ids.iter().zip(vote_results) {
-        votes.insert(id.to_string(), serde_json::Value::from(result.unwrap_or(0)));
+        votes.insert(id.to_string(), serde_json::Value::from(result.ok()));
     }
 
     Json(serde_json::json!({
@@ -2132,7 +2134,8 @@ pub async fn node_earnings(Extension(state): Extension<Arc<AppState>>) -> impl I
     let klever_node_url = state.klever_node_url.clone();
     let contract_address = state.contract_address.clone();
     // The ANCHOR wallet is what signs `registerNode`, so it is the address the
-    // contract credits — NOT `node_address`.
+    // contract credits. `node_address` is the identity address when there is
+    // no such wallet, and nothing is credited to that.
     let wallet = state.anchor_wallet_address.clone().unwrap_or_default();
 
     // The fee and share are network-wide governance parameters that need no

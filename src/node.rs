@@ -2776,70 +2776,53 @@ impl Node {
                     // Fire the first refresh ~15s in, once RPC is likely up.
                     tokio::time::sleep(std::time::Duration::from_secs(15)).await;
                     loop {
-                        // 1. Full, clean pagination of getActiveNodes.
-                        let mut addrs: Vec<String> = Vec::new();
-                        let mut offset = 0u32;
-                        let mut clean = true;
-                        loop {
-                            match crate::chain::sc_views::get_active_nodes(
-                                &http, &tr_url, &tr_contract, offset, 64,
-                            )
-                            .await
-                            {
-                                Ok(page) => {
-                                    let got = page.len() as u32;
-                                    for n in page {
-                                        addrs.push(n.address);
-                                    }
-                                    if got < 64 || offset >= 64 * 32 {
-                                        break;
-                                    }
-                                    offset += got;
-                                }
+                        // 1. The full list. Part of it must NOT be installed
+                        // (Code Audit W4), so any failure skips this round.
+                        let listed = crate::chain::sc_views::list_active_nodes(
+                            &http, &tr_url, &tr_contract, 0,
+                        )
+                        .await;
+                        let mut clean = listed.is_ok();
+                        let nodes = listed.unwrap_or_else(|e| {
+                            debug!(error = %e, "hot-topics: getActiveNodes refresh failed; keeping the previous trusted set");
+                            Vec::new()
+                        });
+                        let node_count = nodes.len();
+                        // 2. Resolve each node's published multiaddrs → PeerId.
+                        let mut peers: std::collections::HashSet<libp2p::PeerId> =
+                            std::collections::HashSet::new();
+                        let read = crate::chain::sc_views::get_metadata_of(
+                            &http,
+                            &tr_url,
+                            &tr_contract,
+                            nodes,
+                            std::time::Instant::now() + std::time::Duration::from_secs(300),
+                        )
+                        .await;
+                        for (node, addrs) in read {
+                            match addrs {
+                                Ok(mas) => peers.extend(
+                                    mas.iter()
+                                        .filter_map(|ma| libp2p::Multiaddr::from_str(ma).ok())
+                                        .flat_map(|m| {
+                                            m.iter()
+                                                .filter_map(|p| match p {
+                                                    libp2p::multiaddr::Protocol::P2p(id) => Some(id),
+                                                    _ => None,
+                                                })
+                                                .collect::<Vec<_>>()
+                                        }),
+                                ),
                                 Err(e) => {
-                                    // A mid-pagination failure must NOT install
-                                    // a partial set (Code Audit W4) — skip this
-                                    // round entirely.
-                                    debug!(error = %e, "hot-topics: getActiveNodes refresh failed; keeping the previous trusted set");
+                                    debug!(node = %node.address, error = %e, "hot-topics: getNodeMetadata failed; skipping this round");
                                     clean = false;
                                     break;
                                 }
                             }
                         }
-                        // 2. Resolve each node's published multiaddrs → PeerId.
-                        let mut peers: std::collections::HashSet<libp2p::PeerId> =
-                            std::collections::HashSet::new();
-                        if clean {
-                            for a in &addrs {
-                                match crate::chain::sc_views::get_node_metadata(
-                                    &http, &tr_url, &tr_contract, a,
-                                )
-                                .await
-                                {
-                                    Ok(mas) => {
-                                        for ma in mas {
-                                            if let Ok(m) = libp2p::Multiaddr::from_str(&ma) {
-                                                for proto in m.iter() {
-                                                    if let libp2p::multiaddr::Protocol::P2p(pid) =
-                                                        proto
-                                                    {
-                                                        peers.insert(pid);
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    Err(e) => {
-                                        debug!(node = %a, error = %e, "hot-topics: getNodeMetadata failed; skipping this round");
-                                        clean = false;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
                         if clean {
                             debug!(
-                                nodes = addrs.len(),
+                                nodes = node_count,
                                 peers = peers.len(),
                                 "hot-topics: refreshed trusted-peer set"
                             );
@@ -3187,7 +3170,7 @@ impl Node {
         // broadcast before the rest of the node tears down. None when
         // anchoring is disabled.
         let mut anchor_task: Option<tokio::task::JoinHandle<()>> = None;
-        let (anchor_trigger_tx, governance_submit_tx, anchor_wallet_address) = if self.config.anchoring.enabled {
+        let (anchor_trigger_tx, governance_submit_tx, anchor_wallet_address, anchor_wallet_link) = if self.config.anchoring.enabled {
             let anchor_klever = self.config.klever.clone();
             let anchor_config = self.config.anchoring.clone();
             let anchor_storage = self.storage.clone();
@@ -3256,6 +3239,14 @@ impl Node {
             let anchor_wallet_address_computed =
                 crate::crypto::pubkey_to_address(&anchor_key.verifying_key())
                     .context("computing anchor wallet address for governance display")?;
+            // Spec 12 §4.5: the wallet signs its link to this node here, once.
+            let anchor_wallet_link = crate::crypto::anchor_link::AnchorWalletLink::new(
+                &self.signing_key,
+                &anchor_key,
+                self.config.network_id(),
+            )
+            .context("signing the link between node and anchor wallet")?
+            .map(Arc::new);
             // Explicit drop is documentation-of-intent — `wallet_key_secret`
             // would naturally scope-exit at the next `}`, but making the
             // zeroize boundary visible at the line a reviewer looks for
@@ -3331,9 +3322,9 @@ impl Node {
                 });
             }
 
-            (Some(trigger_tx), Some(gov_tx), Some(anchor_wallet_address_computed))
+            (Some(trigger_tx), Some(gov_tx), Some(anchor_wallet_address_computed), anchor_wallet_link)
         } else {
-            (None, None, None)
+            (None, None, None, None)
         };
 
         // IPFS client (stored for API media endpoints)
@@ -3395,7 +3386,13 @@ impl Node {
         .with_channel_verify_config(self.config.channel_verify.clone());
 
         // Start metrics collector (spec 10-dashboard.md §6)
-        let node_address = self.address().unwrap_or_default();
+        // The wallet that is registered, anchors and pays, so the one whose
+        // registration, metadata, pause and balance matter. It differs from the
+        // identity address when a separate `[anchoring] wallet_key` is set.
+        let node_address = match &anchor_wallet_address {
+            Some(wallet) => wallet.clone(),
+            None => self.address().unwrap_or_default(),
+        };
         let metrics_collector = crate::metrics::MetricsCollector::new(
             self.config.metrics.clone(),
             self.storage.clone(),
@@ -3825,10 +3822,11 @@ impl Node {
             // anchoring is disabled (no signing key loaded).
             governance_submit_tx,
             // The klv1... address that will actually sign governance
-            // TXs — distinct from `node_address` when a separate
-            // `[anchoring] wallet_key` is configured. `None` when
-            // anchoring is disabled.
+            // TXs. The same as `node_address`, but `None` when anchoring
+            // is disabled.
             anchor_wallet_address,
+            // Spec 12 §4.5 — `Some` only with a separate anchor wallet.
+            anchor_wallet_link,
             // governance-dashboard-plan.md Phase 8 — snapshot of
             // `[alerts]` config (drives `GET /admin/alerts/config`) and
             // the test-alert request sender (`None` when alerts are

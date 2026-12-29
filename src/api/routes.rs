@@ -1407,6 +1407,13 @@ pub async fn network_nodes(
     }
 }
 
+/// 5-minute positive TTL per spec 13 §4.5. Constant rather than
+/// configurable because the spec ties it to client behaviour
+/// (clients are told 300s in the response body); changing it
+/// without a coordinated client update would just produce
+/// stale-cache mismatches.
+const BOOTSTRAP_CANDIDATES_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
 /// GET /api/v1/network/discovery/bootstrap-candidates
 ///
 /// Public, no auth (spec 13 §4.5). Returns the node's union of known
@@ -1434,7 +1441,7 @@ pub async fn network_nodes(
 /// Filters per spec 13 §7 (tier 3 only):
 ///   - Skip entries whose `last_anchor_at` is older than
 ///     `[network.discovery] max_peer_staleness_days`.
-///   - Skip the node's own anchorer address (the caller already knows
+///   - Skip the node's own registration (the caller already knows
 ///     about us).
 ///   - Skip entries whose `getNodeMetadata` is empty (privacy profile
 ///     — operator opted out of publication; spec 13 §6).
@@ -1448,12 +1455,7 @@ pub async fn network_nodes(
 pub async fn network_bootstrap_candidates(
     Extension(state): Extension<Arc<AppState>>,
 ) -> impl IntoResponse {
-    // 5-minute positive TTL per spec 13 §4.5. Constant rather than
-    // configurable because the spec ties it to client behaviour
-    // (clients are told 300s in the response body); changing it
-    // without a coordinated client update would just produce
-    // stale-cache mismatches.
-    const CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+    const CACHE_TTL: std::time::Duration = BOOTSTRAP_CANDIDATES_TTL;
     // Shorter negative TTL — when the upstream is unhealthy and we
     // serve an empty body, we want to recover quickly after the RPC
     // comes back online (Security Audit N3 / Code Audit W1 follow-up).
@@ -1513,6 +1515,7 @@ pub async fn network_bootstrap_candidates(
         payload: serde_json::Value,
         ttl_for_freshness: std::time::Duration,
         max_age_header: String,
+        sc_peers: Option<ScPeersRead>,
     ) -> axum::response::Response {
         // The "freshness duration" is used to set the Instant such
         // that elapsed-since-write < TTL behaves correctly for both
@@ -1522,7 +1525,14 @@ pub async fn network_bootstrap_candidates(
         // single comparison on the read side.
         let backdate = CACHE_TTL.checked_sub(ttl_for_freshness).unwrap_or_default();
         let mut write = state.bootstrap_candidates_cache.write().await;
+        // A failed read says nothing about who is registered.
+        let old = write.take().map(|old| old.sc_peers).unwrap_or_default();
+        let sc_peers = match sc_peers {
+            Some(read) => read.over(old),
+            None => old,
+        };
         *write = Some(crate::api::state::CachedBootstrapCandidates {
+            sc_peers,
             payload: payload.clone(),
             generated_at: std::time::Instant::now()
                 .checked_sub(backdate)
@@ -1558,7 +1568,7 @@ pub async fn network_bootstrap_candidates(
     // queried.
     let (sc, sc_failure_note) = if !state.sc_discovery_enabled {
         (
-            Vec::new(),
+            ScView::default(),
             Some(
                 "sc_discovery disabled (isolated-subnet mode — the on-chain \
                  registry is not queried by this node)"
@@ -1567,27 +1577,33 @@ pub async fn network_bootstrap_candidates(
         )
     } else if state.klever_node_url.is_empty() || state.contract_address.is_empty() {
         (
-            Vec::new(),
+            ScView::default(),
             Some("this node is not configured to query the on-chain registry".to_string()),
         )
     } else {
         match tokio::time::timeout(REFRESH_TIMEOUT, gather_sc_candidates(&state)).await {
-            Ok(Ok(entries)) => (entries, None),
+            Ok(Ok(view)) => (view, None),
             Ok(Err(reason)) => {
                 tracing::debug!(reason = %reason, "bootstrap-candidates: SC fan-out failed");
-                (Vec::new(), Some(reason))
+                (ScView::default(), Some(reason))
             }
             Err(_elapsed) => {
                 tracing::warn!(
                     timeout_secs = REFRESH_TIMEOUT.as_secs(),
                     "bootstrap-candidates: SC fan-out timed out"
                 );
-                (Vec::new(), Some("refresh budget exceeded".to_string()))
+                (ScView::default(), Some("refresh budget exceeded".to_string()))
             }
         }
     };
 
-    let candidates = merge_candidates(book, config, sc);
+    // The list was readable, but no address of any node on it.
+    let sc_failure_note = sc_failure_note.or_else(|| {
+        (!sc.peers.0.is_empty() && sc.peers.0.values().all(Option::is_none))
+            .then(|| "on-chain registry temporarily unavailable".to_string())
+    });
+    let sc_peers = sc_failure_note.is_none().then_some(sc.peers);
+    let candidates = merge_candidates(book, config, sc.candidates);
 
     // Positive TTL when SC contributed; negative TTL when SC was
     // unavailable so we re-poll soon. Tier 1+2 are stable within
@@ -1605,7 +1621,7 @@ pub async fn network_bootstrap_candidates(
     if let Some(note) = sc_failure_note {
         payload["source_note"] = serde_json::Value::String(note);
     }
-    cache_and_respond(&state, payload, ttl, max_age_header).await
+    cache_and_respond(&state, payload, ttl, max_age_header, sc_peers).await
 }
 
 /// Internal candidate type carried through the merge pipeline. Built
@@ -1774,16 +1790,83 @@ fn gather_config_candidates(state: &Arc<AppState>) -> Vec<CandidateEntry> {
     out
 }
 
+/// What one read of the on-chain registry gave.
+#[derive(Default)]
+struct ScView {
+    /// Peers to dial; this node is left out.
+    candidates: Vec<CandidateEntry>,
+    /// PeerIds the registered nodes publish; this node is included.
+    peers: ScPeersRead,
+}
+
+/// PeerIds by the wallet that published them. `None`: registered, but its
+/// addresses could not be read.
+#[derive(Default)]
+struct ScPeersRead(std::collections::HashMap<String, Option<Vec<String>>>);
+
+impl ScPeersRead {
+    /// Replace what was known before. A wallet whose addresses could not be
+    /// read keeps its old entry with the old time; one that is no longer
+    /// registered is dropped.
+    fn over(
+        self,
+        mut old: std::collections::HashMap<String, crate::api::state::ScPeerIds>,
+    ) -> std::collections::HashMap<String, crate::api::state::ScPeerIds> {
+        let read_at = std::time::Instant::now();
+        self.0
+            .into_iter()
+            .filter_map(|(owner, ids)| {
+                let entry = match ids {
+                    Some(ids) => crate::api::state::ScPeerIds { ids, read_at },
+                    None => old.remove(&owner)?,
+                };
+                Some((owner, entry))
+            })
+            .collect()
+    }
+}
+
+impl ScView {
+    /// Take in the published addresses of one registered node.
+    fn add(&mut self, owner: &str, last_anchor_at: u64, multiaddrs: Vec<String>, is_self: bool) {
+        let mut ids = Vec::new();
+        for multiaddr in multiaddrs {
+            if !sanitize_multiaddr_str(&multiaddr) {
+                continue;
+            }
+            let peer_id = extract_peer_id(&multiaddr);
+            ids.extend(peer_id.clone());
+            if is_self {
+                continue;
+            }
+            let transport = crate::chain::sc_views::classify_transport(&multiaddr).as_str();
+            self.candidates.push(CandidateEntry {
+                peer_id,
+                multiaddr,
+                last_anchor_at: Some(last_anchor_at),
+                source: "sc",
+                // getActiveNodes excludes paused entries server-side
+                // (spec 12 §2.10), so we surface a hard false rather
+                // than recheck isNodePaused per candidate.
+                paused: false,
+                owner_address: Some(owner.to_string()),
+                transport,
+            });
+        }
+        self.peers.0.insert(owner.to_string(), Some(ids));
+    }
+}
+
 /// Tier 3 — page `getActiveNodes`, fetch metadata per candidate,
 /// build entries. Returns `Err(reason)` on hard SC failure so the
 /// handler can surface it as `source_note` while still serving tier
 /// 1+2.
 async fn gather_sc_candidates(
     state: &Arc<AppState>,
-) -> Result<Vec<CandidateEntry>, String> {
-    // Same pagination + cap as sc_discovery::fan_out_once.
-    const PAGE_SIZE: u32 = 64;
-    const MAX_CANDIDATES: usize = 256;
+) -> Result<ScView, String> {
+    // Leaves the caller's timeout some room, so that what was read counts.
+    const READ_TIME: std::time::Duration = std::time::Duration::from_secs(25);
+    let deadline = std::time::Instant::now() + READ_TIME;
 
     let now_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1791,92 +1874,51 @@ async fn gather_sc_candidates(
         .as_secs();
     let staleness_cutoff = now_unix.saturating_sub(state.max_peer_staleness_secs);
 
-    let mut collected: Vec<crate::chain::sc_views::ActiveNode> = Vec::new();
-    let mut offset: u32 = 0;
-    let http = &state.klever_view_http;
-    loop {
-        match crate::chain::sc_views::get_active_nodes(
-            http,
-            &state.klever_node_url,
-            &state.contract_address,
-            offset,
-            PAGE_SIZE,
-        )
-        .await
-        {
-            Ok(page) => {
-                let page_len = page.len();
-                if page_len == 0 {
-                    break;
-                }
-                collected.extend(page);
-                if collected.len() >= MAX_CANDIDATES {
-                    collected.truncate(MAX_CANDIDATES);
-                    break;
-                }
-                if (page_len as u32) < PAGE_SIZE {
-                    break;
-                }
-                offset = offset.saturating_add(PAGE_SIZE);
-            }
-            Err(e) => {
-                tracing::debug!(
-                    error = %e,
-                    "bootstrap-candidates: getActiveNodes failed"
-                );
-                return Err("on-chain registry temporarily unavailable".to_string());
-            }
-        }
+    // Stale entries are left out before their addresses are read.
+    let mut nodes = crate::chain::sc_views::list_active_nodes(
+        &state.klever_view_http,
+        &state.klever_node_url,
+        &state.contract_address,
+        staleness_cutoff.max(1),
+    )
+    .await
+    .map_err(|e| {
+        tracing::debug!(error = %e, "bootstrap-candidates: getActiveNodes failed");
+        "on-chain registry temporarily unavailable".to_string()
+    })?;
+    // If the time is too short for all, each read covers others, and the
+    // rest keep what is known about them (`ScPeersRead::over`).
+    {
+        use rand::seq::SliceRandom;
+        nodes.shuffle(&mut rand::thread_rng());
     }
 
-    // Filter staleness + self before the metadata fan-out so we don't
-    // burn one SC view call per skipped candidate.
-    let self_addr = state.node_address.clone();
-    let candidates: Vec<crate::chain::sc_views::ActiveNode> = collected
-        .into_iter()
-        .filter(|n| n.address != self_addr)
-        .filter(|n| n.last_anchor_at > 0 && n.last_anchor_at >= staleness_cutoff)
-        .collect();
-
-    let mut entries: Vec<CandidateEntry> = Vec::with_capacity(candidates.len());
-    for cand in &candidates {
-        let multiaddrs = match crate::chain::sc_views::get_node_metadata(
-            http,
-            &state.klever_node_url,
-            &state.contract_address,
-            &cand.address,
-        )
-        .await
-        {
+    let mut view = ScView::default();
+    let read = crate::chain::sc_views::get_metadata_of(
+        &state.klever_view_http,
+        &state.klever_node_url,
+        &state.contract_address,
+        nodes,
+        deadline,
+    )
+    .await;
+    for (cand, multiaddrs) in read {
+        let multiaddrs = match multiaddrs {
             Ok(addrs) => addrs,
-            Err(_) => continue,
-        };
-        if multiaddrs.is_empty() {
-            // Privacy profile — operator chose not to publish (§6).
-            continue;
-        }
-        for raw_addr in multiaddrs {
-            if !sanitize_multiaddr_str(&raw_addr) {
+            // Not a failure of the whole read: one operator with unreadable
+            // addresses must not block all others.
+            Err(e) => {
+                tracing::debug!(error = %e, "bootstrap-candidates: getNodeMetadata failed");
+                view.peers.0.insert(cand.address, None);
                 continue;
             }
-            let transport =
-                crate::chain::sc_views::classify_transport(&raw_addr).as_str();
-            entries.push(CandidateEntry {
-                peer_id: extract_peer_id(&raw_addr),
-                multiaddr: raw_addr,
-                last_anchor_at: Some(cand.last_anchor_at),
-                source: "sc",
-                // getActiveNodes excludes paused entries server-side
-                // (spec 12 §2.10), so we surface a hard false rather
-                // than recheck isNodePaused per candidate.
-                paused: false,
-                owner_address: Some(cand.address.clone()),
-                transport,
-            });
-        }
+        };
+        // Empty: privacy profile — operator chose not to publish (§6).
+        let is_self = cand.address == state.node_address;
+        view.add(&cand.address, cand.last_anchor_at, multiaddrs, is_self);
     }
 
-    Ok(entries)
+    Ok(view)
 }
 
 /// Source ranking for tie-break when two entries share an identical
@@ -9855,10 +9897,8 @@ struct PresenceRecordJson {
 
 /// Build a single response row from a cached record. The SC-enrichment
 /// fields (`verified_on_chain`, `anchored`, `last_anchor_at`) are
-/// computed at response time by consulting the SC-set produced by the
-/// bootstrap-candidates handler. The set is a snapshot of PeerIds that
-/// the local node has observed on-chain in the last bootstrap-
-/// candidates refresh; richer per-anchor data (`anchored`,
+/// computed at response time from the PeerIds the contract named in the
+/// last bootstrap-candidates refresh; richer per-anchor data (`anchored`,
 /// `last_anchor_at`) is currently not surfaced and reports `false /
 /// None` — Phase 2 will wire a per-PeerId index once the
 /// `network/nodes` consolidation lands.
@@ -9895,27 +9935,46 @@ fn presence_row_from_cached(
     }
 }
 
-/// Snapshot of PeerIds that appear in the local `bootstrap_candidates_cache`.
-/// Used to mark presence rows as `verified_on_chain: true` when the
-/// gossip-discovered PeerId also appears in the SC-derived discovery
-/// view (spec 03 §4.1). Returns an empty set if the cache is empty,
-/// disabled (isolated-subnet mode), or hasn't refreshed yet.
+/// Older answers of the registry no longer confirm anything.
+const SC_PEER_IDS_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// PeerIds the contract names (spec 03 §4.1 `verified_on_chain`), as last read
+/// by the bootstrap-candidates refresh. Peers this node merely knows or has
+/// configured are not in it. Empty when the registry was not read yet, not
+/// within [`SC_PEER_IDS_MAX_AGE`], or is not used (isolated-subnet mode).
+///
+/// Never waits for the registry: an outdated answer is renewed in the
+/// background, at the same rate as by the bootstrap-candidates endpoint.
 async fn collect_sc_peer_ids(
     state: &std::sync::Arc<AppState>,
 ) -> std::collections::HashSet<String> {
-    let mut out = std::collections::HashSet::new();
-    let read = state.bootstrap_candidates_cache.read().await;
-    let Some(cached) = read.as_ref() else {
-        return out;
-    };
-    if let Some(arr) = cached.payload.get("candidates").and_then(|v| v.as_array()) {
-        for c in arr {
-            if let Some(pid) = c.get("peer_id").and_then(|v| v.as_str()) {
-                out.insert(pid.to_string());
-            }
-        }
+    if !state.sc_discovery_enabled
+        || state.klever_node_url.is_empty()
+        || state.contract_address.is_empty()
+    {
+        return Default::default();
     }
-    out
+    let (ids, outdated) = {
+        let read = state.bootstrap_candidates_cache.read().await;
+        let ids = read
+            .iter()
+            .flat_map(|c| c.sc_peers.values())
+            .filter(|p| p.read_at.elapsed() < SC_PEER_IDS_MAX_AGE)
+            .flat_map(|p| p.ids.iter().cloned())
+            .collect();
+        let outdated = read
+            .as_ref()
+            .is_none_or(|c| c.generated_at.elapsed() >= BOOTSTRAP_CANDIDATES_TTL);
+        (ids, outdated)
+    };
+    // A taken lock means that a refresh is running.
+    if outdated && state.bootstrap_candidates_refresh.try_lock().is_ok() {
+        let state = state.clone();
+        tokio::spawn(async move {
+            let _ = network_bootstrap_candidates(Extension(state)).await;
+        });
+    }
+    ids
 }
 
 /// GET /api/v1/network/identity
@@ -9926,7 +9985,7 @@ async fn collect_sc_peer_ids(
 /// to the same `peer_id` that signed the gossip record.
 pub async fn network_identity(
     Extension(state): Extension<std::sync::Arc<AppState>>,
-) -> Json<serde_json::Value> {
+) -> impl IntoResponse {
     let broadcasting = state
         .presence_manager
         .as_ref()
@@ -9945,13 +10004,18 @@ pub async fn network_identity(
         .as_ref()
         .map(|m| m.self_peer_id().to_string())
         .unwrap_or_else(|| state.network_peer_id.clone());
-    Json(serde_json::json!({
+    // `anchor_wallet` is only valid for minutes, so nothing may keep it.
+    ([(header::CACHE_CONTROL, "no-store")], Json(serde_json::json!({
         "peer_id": peer_id,
         "network_id": state.network_id,
         "version": env!("CARGO_PKG_VERSION"),
         "public_url": state.public_url,
         "presence_broadcasting": broadcasting,
-    }))
+        // Spec 12 §4.5: null unless a separate wallet anchors.
+        "anchor_wallet": state.anchor_wallet_link.as_ref().map(|link| {
+            link.proof(chrono::Utc::now().timestamp_millis().max(0) as u64)
+        }),
+    })))
 }
 
 /// GET /api/v1/network/presence
@@ -13030,5 +13094,255 @@ mod channel_messages_around_tests {
         let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(v["target_found"], serde_json::json!(true));
         assert_eq!(ids(&v), vec![2]);
+    }
+}
+
+#[cfg(test)]
+mod registry_peer_tests {
+    //! `verified_on_chain` (spec 03 §4.1) and the anchor wallet link in
+    //! `/network/identity` (spec 12 §4.5), l2-node 0.165.0.
+    use super::*;
+    use crate::api::state::{CachedBootstrapCandidates, ScPeerIds};
+    use crate::crypto::anchor_link::{AnchorWalletLink, AnchorWalletProof};
+    use crate::messages::router::MessageRouter;
+    use crate::storage::identity::IdentityResolver;
+    use crate::storage::rocks::Storage;
+    use std::collections::HashMap;
+    use std::time::{Duration, Instant};
+    use tempfile::TempDir;
+
+    const REGISTERED: &str = "12D3KooWNx9TnsmVQux3fMm6sUUe5tFdeXjECUSyDqYtYfsbt3Mo";
+    const KNOWN_ONLY: &str = "12D3KooWEyoppNCUx8Yx66oV9fJnriXwCcXwDDUA2kj6vnc6iDEp";
+
+    /// The registry is configured, but nothing answers there.
+    fn state() -> (AppState, TempDir) {
+        let dir = TempDir::new().unwrap();
+        let storage = Storage::open(dir.path()).unwrap();
+        let identity = IdentityResolver::new(storage.clone());
+        let router = MessageRouter::new(
+            storage.clone(),
+            identity.clone(),
+            None,
+            "testnet".to_string(),
+            usize::MAX,
+            Arc::new(crate::metrics::counters::NetworkCounters::new()),
+            crate::config::RateLimitsConfig::default(),
+        );
+        let s = AppState::new(
+            storage, router, "n".into(), "testnet".into(), "http://127.0.0.1:1".into(), "klv1contract".into(),
+            None, identity, None, None, None,
+        );
+        (s, dir)
+    }
+
+    /// The wallet that `mock_rpc` lists as registered.
+    fn owner() -> String {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[9; 32]).verifying_key();
+        crate::crypto::pubkey_to_address(&key).unwrap()
+    }
+
+    /// An RPC with one registered node. `metadata` answers `getNodeMetadata`;
+    /// without `list` everything gets a rate-limit error.
+    async fn mock_rpc(list: bool, metadata: &'static str) -> String {
+        use base64::Engine;
+        let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+        let key = ed25519_dalek::SigningKey::from_bytes(&[9; 32]).verifying_key().to_bytes();
+        let now = (chrono::Utc::now().timestamp() as u32).to_be_bytes();
+        let nodes = serde_json::json!({ "error": "", "data": { "data": {
+            "returnCode": "Ok", "returnData": [b64(&key), b64(&now)] }}}).to_string();
+        let app = axum::Router::new().route("/vm/query", axum::routing::post(
+            move |Json(q): Json<serde_json::Value>| {
+                let answer = match (list, q["funcName"] == "getActiveNodes") {
+                    (false, _) => (StatusCode::TOO_MANY_REQUESTS, RATE_LIMITED.to_string()),
+                    (true, true) => (StatusCode::OK, nodes.clone()),
+                    (true, false) => (StatusCode::OK, metadata.to_string()),
+                };
+                async move { answer }
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        url
+    }
+
+    const RATE_LIMITED: &str = r#"{"error":"too many requests"}"#;
+    const NOTHING_PUBLISHED: &str = r#"{"error":"","data":{"data":{"returnCode":"Ok","returnData":[]}}}"#;
+
+    /// Refresh over the set from `cached` and tell whether REGISTERED is still
+    /// in it, and whether the read counted as failed.
+    async fn after_refresh(list: bool, metadata: &'static str, age: Duration) -> (bool, bool) {
+        let (mut s, _d) = state();
+        s.klever_node_url = mock_rpc(list, metadata).await;
+        let s = Arc::new(s);
+        put(&s, cached(age)).await;
+        let _ = network_bootstrap_candidates(Extension(s.clone())).await;
+        let failed = {
+            let read = s.bootstrap_candidates_cache.read().await;
+            read.as_ref().unwrap().payload.get("source_note").is_some()
+        };
+        (collect_sc_peer_ids(&s).await.contains(REGISTERED), failed)
+    }
+
+    #[tokio::test]
+    async fn an_rpc_that_refuses_does_not_count_as_an_empty_registry() {
+        let age = BOOTSTRAP_CANDIDATES_TTL;
+        assert_eq!(after_refresh(false, "", age).await, (true, true));
+        for refused in [RATE_LIMITED, r#"{"message":"slow down"}"#, "<html>"] {
+            assert_eq!(after_refresh(true, refused, age).await, (true, true), "{refused}");
+            // It keeps its age.
+            assert_eq!(after_refresh(true, refused, SC_PEER_IDS_MAX_AGE).await, (false, true));
+        }
+        // A real answer replaces it.
+        assert_eq!(after_refresh(true, NOTHING_PUBLISHED, age).await, (false, false));
+    }
+
+    /// The dashboard must not offer a paid registration, or say that the node
+    /// can't vote, because the RPC refused.
+    #[tokio::test]
+    async fn the_dashboard_says_unknown_when_the_rpc_refuses() {
+        async fn body(r: impl IntoResponse) -> serde_json::Value {
+            let body = axum::body::to_bytes(r.into_response().into_body(), 65_536).await.unwrap();
+            serde_json::from_slice(&body).unwrap()
+        }
+        async fn ask(answer: &'static str) -> (serde_json::Value, serde_json::Value) {
+            let app = axum::Router::new()
+                .route("/vm/hex", axum::routing::post(move || async move { answer }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (mut s, _d) = state();
+            s.klever_node_url = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            s.anchor_wallet_address = Some(owner());
+            s.node_address = owner();
+            let s = Arc::new(s);
+            let query = Query(serde_json::from_str(r#"{"proposal_ids":"1"}"#).unwrap());
+            (
+                body(crate::api::admin::node_registration(Extension(s.clone())).await).await,
+                body(crate::api::admin::governance_node_wallet_status(Extension(s), query).await).await,
+            )
+        }
+        let (reg, gov) = ask(RATE_LIMITED).await;
+        assert_eq!(reg["registration_source"], "unknown");
+        assert!(reg["registered"].is_null() && reg["fee_klv_raw"].is_null());
+        assert!(gov["is_registered_node"].is_null() && gov["is_active"].is_null());
+        assert!(gov["votes"]["1"].is_null());
+        // The contract itself says no.
+        let (reg, gov) = ask(r#"{"error":"","data":{"data":""}}"#).await;
+        assert_eq!(reg["registration_source"], "none");
+        assert_eq!((&reg["registered"], &reg["fee_klv_raw"]), (&false.into(), &"0".into()));
+        assert_eq!((&gov["is_registered_node"], &gov["is_active"]), (&false.into(), &false.into()));
+        assert_eq!(gov["votes"]["1"], 0);
+    }
+
+    #[test]
+    fn a_wallet_that_is_no_longer_registered_is_dropped() {
+        let old = cached(Duration::ZERO).sc_peers;
+        assert!(ScPeersRead::default().over(old.clone()).is_empty());
+        let kept = ScPeersRead(HashMap::from([(owner(), None), ("klv1new".into(), None)])).over(old);
+        assert_eq!(kept.keys().collect::<Vec<_>>(), [&owner()]);
+    }
+
+    fn addr(peer: &str) -> String {
+        format!("/dns4/node.example.org/tcp/41720/p2p/{peer}")
+    }
+
+    /// A cache as after a good refresh: one registered peer, one that is only
+    /// in the peer book.
+    fn cached(age: Duration) -> CachedBootstrapCandidates {
+        let at = Instant::now().checked_sub(age).unwrap();
+        CachedBootstrapCandidates {
+            payload: serde_json::json!({ "candidates": [
+                { "peer_id": REGISTERED, "source": "sc" },
+                { "peer_id": KNOWN_ONLY, "source": "book" },
+            ]}),
+            generated_at: at,
+            sc_peers: HashMap::from([(owner(), ScPeerIds { ids: vec![REGISTERED.into()], read_at: at })]),
+        }
+    }
+
+    async fn put(s: &AppState, c: CachedBootstrapCandidates) {
+        *s.bootstrap_candidates_cache.write().await = Some(c);
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_is_only_known_is_not_verified() {
+        let (s, _d) = state();
+        let s = Arc::new(s);
+        put(&s, cached(Duration::ZERO)).await;
+        let ids = collect_sc_peer_ids(&s).await;
+        assert!(ids.contains(REGISTERED));
+        assert!(!ids.contains(KNOWN_ONLY));
+    }
+
+    #[test]
+    fn registry_view_leaves_this_node_out_of_the_candidates_only() {
+        let mut view = ScView::default();
+        view.add("klv1other", 5, vec![addr(KNOWN_ONLY), "/dns4/no-peer.example.org/tcp/1".into()], false);
+        view.add("klv1self", 6, vec![addr(REGISTERED), format!("{}\u{202e}", addr(REGISTERED))], true);
+        assert_eq!(view.peers.0["klv1other"], Some(vec![KNOWN_ONLY.to_string()]));
+        assert_eq!(view.peers.0["klv1self"], Some(vec![REGISTERED.to_string()]));
+        assert_eq!(view.candidates.len(), 2);
+        assert!(view.candidates.iter().all(|c| c.owner_address.as_deref() == Some("klv1other")));
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_keeps_the_last_good_answer_for_an_hour() {
+        let (s, _d) = state();
+        let s = Arc::new(s);
+        put(&s, cached(BOOTSTRAP_CANDIDATES_TTL)).await;
+        let _ = network_bootstrap_candidates(Extension(s.clone())).await;
+        {
+            let read = s.bootstrap_candidates_cache.read().await;
+            assert!(read.as_ref().unwrap().payload.get("source_note").is_some(), "the read failed");
+        }
+        assert!(collect_sc_peer_ids(&s).await.contains(REGISTERED));
+        put(&s, cached(SC_PEER_IDS_MAX_AGE)).await;
+        assert!(collect_sc_peer_ids(&s).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unread_registry_is_read_in_the_background() {
+        let (s, _d) = state();
+        let s = Arc::new(s);
+        assert!(collect_sc_peer_ids(&s).await.is_empty());
+        for _ in 0..200 {
+            if s.bootstrap_candidates_cache.read().await.is_some() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("no refresh was started");
+    }
+
+    #[tokio::test]
+    async fn isolated_nodes_never_ask_the_registry() {
+        let (mut s, _d) = state();
+        s.sc_discovery_enabled = false;
+        let s = Arc::new(s);
+        put(&s, cached(BOOTSTRAP_CANDIDATES_TTL)).await;
+        assert!(collect_sc_peer_ids(&s).await.is_empty());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let read = s.bootstrap_candidates_cache.read().await;
+        assert!(read.as_ref().unwrap().payload.get("source_note").is_none(), "no refresh ran");
+    }
+
+    async fn identity(s: AppState) -> serde_json::Value {
+        let response = network_identity(Extension(Arc::new(s))).await.into_response();
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let body = axum::body::to_bytes(response.into_body(), 65_536).await.unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn identity_shows_the_link_of_a_separate_anchor_wallet() {
+        let (mut s, _d) = state();
+        let key = |b: u8| ed25519_dalek::SigningKey::from_bytes(&[b; 32]);
+        let link = AnchorWalletLink::new(&key(1), &key(2), "testnet").unwrap().unwrap();
+        let body = identity(state().0).await;
+        assert!(body["anchor_wallet"].is_null());
+        s.anchor_wallet_link = Some(Arc::new(link));
+        let body = identity(s).await;
+        let proof: AnchorWalletProof = serde_json::from_value(body["anchor_wallet"].clone()).unwrap();
+        proof.verify("testnet", chrono::Utc::now().timestamp_millis() as u64).unwrap();
     }
 }

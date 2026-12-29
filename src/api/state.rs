@@ -296,7 +296,8 @@ pub struct AppState {
     pub klever_view_http: reqwest::Client,
     /// Ogmara KApp smart contract address (from config).
     pub contract_address: String,
-    /// Node's Klever wallet address (klv1...).
+    /// The node's address on Klever (klv1...): its anchoring wallet, or its
+    /// identity address when anchoring is off.
     pub node_address: String,
     /// IPFS client for media upload/retrieval (None if IPFS not configured).
     pub ipfs: Option<IpfsClient>,
@@ -316,14 +317,15 @@ pub struct AppState {
     /// not enabled (no signing key is loaded in that case). See
     /// `chain::anchoring::GovernanceSubmitRequest`.
     pub governance_submit: Option<crate::chain::anchoring::GovernanceSubmitSender>,
-    /// The klv1... address that will actually sign governance TXs —
-    /// i.e. the resolved anchor wallet address (env/config
-    /// `wallet_key`, or the node identity key if unset). Distinct from
-    /// `node_address` when a separate anchor `wallet_key` is
-    /// configured; the dashboard must show THIS address as "the wallet
-    /// voting on your behalf," not `node_address`. `None` if anchoring
-    /// is not enabled.
+    /// The klv1... address that anchors and signs governance TXs: that of
+    /// the env/config `wallet_key`, or the node identity key if unset. The
+    /// same as `node_address` when set. `None` if anchoring is not enabled,
+    /// so that nothing is offered that would need a signature.
     pub anchor_wallet_address: Option<String>,
+    /// Proves that this node and its separate anchor wallet belong together
+    /// (spec 12 §4.5). `None` when the identity key anchors or anchoring is
+    /// off. Holds the identity key, never the wallet's.
+    pub anchor_wallet_link: Option<Arc<crate::crypto::anchor_link::AnchorWalletLink>>,
     /// Channel to publish messages to GossipSub via the network layer.
     /// Carries a [`crate::network::GossipPublish`] (topic + bytes +
     /// optional outcome responder, l2-node 0.48.4).
@@ -620,6 +622,19 @@ pub struct CachedBootstrapCandidates {
     pub payload: serde_json::Value,
     /// `Instant` at generation — used for TTL comparison.
     pub generated_at: Instant,
+    /// PeerIds the contract itself names, by the wallet that published them
+    /// (spec 13 §10.6 `verified_on_chain`), this node included. Unlike
+    /// `payload`, which also lists known and configured peers. What could not
+    /// be read keeps its previous entry.
+    pub sc_peers: HashMap<String, ScPeerIds>,
+}
+
+/// PeerIds in the published addresses of one active registered node.
+#[derive(Clone)]
+pub struct ScPeerIds {
+    pub ids: Vec<String>,
+    /// When the contract said so.
+    pub read_at: Instant,
 }
 
 impl AppState {
@@ -704,6 +719,7 @@ impl AppState {
             "testnet".to_string(),                          // network_id — fine for tests
             None,                                           // governance_submit — disabled in tests
             None,                                           // anchor_wallet_address — disabled in tests
+            None,                                           // anchor_wallet_link — disabled in tests
             crate::config::AlertsConfig::default(),         // alerts_config — default in tests
             crate::config::BotsConfig::default(),           // bots_config — default in tests
             None,                                           // alert_test_tx — disabled in tests
@@ -764,6 +780,7 @@ impl AppState {
         network_id: String,
         governance_submit: Option<crate::chain::anchoring::GovernanceSubmitSender>,
         anchor_wallet_address: Option<String>,
+        anchor_wallet_link: Option<Arc<crate::crypto::anchor_link::AnchorWalletLink>>,
         alerts_config: crate::config::AlertsConfig,
         bots_config: crate::config::BotsConfig,
         alert_test_tx: Option<crate::notifications::alerts::TestAlertSender>,
@@ -891,6 +908,7 @@ impl AppState {
             auth_nonce_seen,
             governance_submit,
             anchor_wallet_address,
+            anchor_wallet_link,
             governance_inflight,
             pchansync_claim_gate,
             pchansync_no_proof,

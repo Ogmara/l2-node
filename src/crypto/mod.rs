@@ -8,6 +8,7 @@
 //! Also provides Keccak-256 hashing, bech32 address encoding, and
 //! X25519 key derivation for DM encryption.
 
+pub mod anchor_link;
 pub mod merkle;
 pub mod signing;
 
@@ -52,8 +53,14 @@ pub fn keccak256(data: &[u8]) -> [u8; 32] {
 
 /// Derive a Klever wallet address (klv1...) from an Ed25519 public key.
 pub fn pubkey_to_address(pubkey: &VerifyingKey) -> Result<String, CryptoError> {
+    address_from_bytes(pubkey.as_bytes())
+}
+
+/// Encode the 32 bytes of an on-chain address as `klv1...`. They need not be
+/// a valid Ed25519 key: contracts have addresses too.
+pub fn address_from_bytes(bytes: &[u8; 32]) -> Result<String, CryptoError> {
     let hrp = bech32::Hrp::parse(WALLET_HRP).expect("valid hrp");
-    bech32::encode::<bech32::Bech32>(hrp, pubkey.as_bytes())
+    bech32::encode::<bech32::Bech32>(hrp, bytes)
         .map_err(|e| CryptoError::Bech32Error(e.to_string()))
 }
 

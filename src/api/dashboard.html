@@ -1112,6 +1112,9 @@ const ANCH_STRINGS = {
   last_none: 'No anchor submitted yet',
   state_a_title: 'Anchoring is disabled',
   state_a_body: 'Set <code>[anchoring] enabled = true</code> in your node config to start participating in the network truth layer. No on-chain action available from here.',
+  state_unknown_title: 'Registration status unknown',
+  state_unknown_body: 'The Klever node did not answer, so it is not known whether this node is registered. Anchoring is not affected by this display. Reload the page in a minute.',
+  err_fee_unknown: 'The registration fee could not be read from the contract. Try again in a minute.',
   state_b_title: 'Register your node on-chain to start anchoring',
   state_b_prime_title: 'Legacy authorization detected — migration recommended',
   state_b_prime_body: (wallet) =>
@@ -1580,6 +1583,8 @@ function renderAnchoring(data) {
   const action = document.getElementById('anch-action');
   if (data.anchoring_configured === false) {
     action.innerHTML = `<h3>${esc(ANCH_STRINGS.state_a_title)}</h3><p>${ANCH_STRINGS.state_a_body}</p>`;
+  } else if (source === 'unknown') {
+    action.innerHTML = `<h3 style="color:var(--yellow)">${esc(ANCH_STRINGS.state_unknown_title)}</h3><p style="margin-top:8px">${esc(ANCH_STRINGS.state_unknown_body)}</p>`;
   } else if (source === 'legacy') {
     action.innerHTML = `
       <h3 style="color:var(--yellow)">${esc(ANCH_STRINGS.state_b_prime_title)}</h3>
@@ -1687,6 +1692,10 @@ async function registerNodeOnChain() {
   }
 
   setStatus('Building transaction…');
+  // Without the fee the contract would refuse the transaction, and it costs gas.
+  if (anchState.fee_klv_raw === null || anchState.fee_klv_raw === undefined) {
+    setStatus(''); setError(esc(ANCH_STRINGS.err_fee_unknown)); return;
+  }
   const feeRaw = Number(anchState.fee_klv_raw) || 0;
 
   // Klever extension buildTransaction signature (verified against the
@@ -2010,6 +2019,8 @@ async function loadGovernanceWallet() {
     const data = await resp.json();
     if (data.wallet_address === null || data.wallet_address === undefined) {
       el.innerHTML = `<span style="color:var(--fg2)">Governance actions unavailable — anchoring is not enabled on this node.</span>`;
+    } else if (data.is_active === null) {
+      el.innerHTML = `Voting as node: <span style="font-family:var(--mono)">${esc(data.wallet_address)}</span> — <span style="color:var(--yellow)">Status unknown (Klever did not answer)</span>`;
     } else if (data.is_active) {
       el.innerHTML = `Voting as node: <span style="font-family:var(--mono)">${esc(data.wallet_address)}</span> — <span style="color:var(--green)">Active</span>`;
     } else if (data.is_registered_node) {
@@ -2054,7 +2065,7 @@ async function loadNodeProposals() {
     // thus possibly more matching ones) exist beyond it. Comparing
     // against `total` instead of this page's length is the only way
     // to get "Next" right while a status filter is active.
-    document.getElementById('gov-node-next').disabled = (govNodeOffset + GOV_PAGE_SIZE) >= (data.total ?? 0);
+    document.getElementById('gov-node-next').disabled = govIsLastPage(govNodeOffset, data.total, govNodeProposals.length, status);
   } catch (e) {
     body.innerHTML = `<tr><td colspan="6" style="color:var(--red)">Failed to load: ${esc(e.message || e)}</td></tr>`;
   }
@@ -2063,6 +2074,13 @@ async function loadNodeProposals() {
 function govNodePage(dir) {
   govNodeOffset = Math.max(0, govNodeOffset + dir * GOV_PAGE_SIZE);
   loadNodeProposals();
+}
+
+// Without a total, only an unfiltered page that isn't full proves that it is
+// the last one.
+function govIsLastPage(offset, total, shown, status) {
+  if (total == null) return status === 'all' && shown < GOV_PAGE_SIZE;
+  return offset + GOV_PAGE_SIZE >= total;
 }
 
 async function loadUserProposals() {
@@ -2089,7 +2107,7 @@ async function loadUserProposals() {
     }
     document.getElementById('gov-user-page-label').textContent = `Offset ${govUserOffset} (total ${data.total ?? '--'})`;
     document.getElementById('gov-user-prev').disabled = govUserOffset === 0;
-    document.getElementById('gov-user-next').disabled = (govUserOffset + GOV_PAGE_SIZE) >= (data.total ?? 0);
+    document.getElementById('gov-user-next').disabled = govIsLastPage(govUserOffset, data.total, govUserProposals.length, 'all');
   } catch (e) {
     body.innerHTML = `<tr><td colspan="5" style="color:var(--red)">Failed to load: ${esc(e.message || e)}</td></tr>`;
   }
@@ -2130,6 +2148,8 @@ function renderGovDetail(p, wallet) {
   let voteButtons;
   if (!wallet || wallet.wallet_address === null || wallet.wallet_address === undefined) {
     voteButtons = `<span style="color:var(--fg2)">Governance actions unavailable — anchoring is not enabled on this node.</span>`;
+  } else if (wallet.is_active === null || myVote === null) {
+    voteButtons = `<span style="color:var(--fg2)">Klever did not answer, so it is not known whether this node can vote. Reload in a minute.</span>`;
   } else if (!wallet.is_active) {
     voteButtons = `<span style="color:var(--fg2)">This node is not an active registered node — voting disabled.</span>`;
   } else if (myVote === 1) {

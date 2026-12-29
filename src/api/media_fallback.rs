@@ -61,8 +61,8 @@ use futures::StreamExt;
 #[derive(Clone)]
 pub struct MediaFallbackState {
     /// SC candidate snapshot — built lazily on the first fallback
-    /// fetch, refreshed when its `generated_at` is older than the
-    /// `peer_fallback_candidate_cache_secs` budget. `None` until the
+    /// fetch, refreshed when `peer_fallback_candidate_cache_secs` are
+    /// over. `None` until the
     /// first refresh runs; transient Klever RPC failures keep the
     /// last good snapshot in place rather than dropping to empty.
     pub candidates: Arc<RwLock<Option<CandidateSnapshot>>>,
@@ -100,9 +100,9 @@ pub struct MediaFallbackState {
 /// URLs. Held under the RwLock in [`MediaFallbackState`].
 #[derive(Debug, Clone)]
 pub struct CandidateSnapshot {
-    /// Instant at refresh — TTL is measured against this. `Instant`
-    /// (monotonic) avoids wall-clock-drift bugs at TTL boundaries.
-    pub generated_at: Instant,
+    /// When the registry is read again. `Instant` (monotonic) avoids
+    /// wall-clock-drift bugs at TTL boundaries.
+    pub renew_at: Instant,
     /// Resolved candidates: each has the klv1 address (for
     /// diagnostic logging), the api_endpoint we will dial, and the
     /// classified transport (so callers can skip onion entries
@@ -394,6 +394,15 @@ pub fn resolve_endpoints(
     out
 }
 
+/// Pause after a failed read of the registry.
+const RETRY_AFTER_FAILURE: Duration = Duration::from_secs(60);
+
+/// Now plus `wait`, which an operator sets: an absurd value must not panic.
+fn after(wait: Duration) -> Instant {
+    let now = Instant::now();
+    now.checked_add(wait).unwrap_or(now + Duration::from_secs(24 * 3600))
+}
+
 /// Refresh the cached candidate snapshot (or return the cached one
 /// if still within TTL). Returns the current entries.
 ///
@@ -418,7 +427,7 @@ async fn ensure_snapshot(
     {
         let read = state.candidates.read().await;
         if let Some(snap) = read.as_ref() {
-            if snap.generated_at.elapsed() < ttl {
+            if Instant::now() < snap.renew_at {
                 return snap.entries.clone();
             }
         }
@@ -427,66 +436,41 @@ async fn ensure_snapshot(
     // Refresh path: do the SC RPC + storage resolution with NO lock
     // held. Concurrent refreshes are bounded by the global semaphore
     // (default 16) and are functionally idempotent.
-    const PAGE_SIZE: u32 = 64;
-    const MAX_TOTAL: usize = 256;
-    let mut collected: Vec<sc_views::ActiveNode> = Vec::new();
-    let mut offset: u32 = 0;
-    loop {
-        match sc_views::get_active_nodes(
-            &state.http,
-            &state.klever_node_url,
-            &state.contract_address,
-            offset,
-            PAGE_SIZE,
-        )
-        .await
-        {
-            Ok(page) => {
-                let page_len = page.len();
-                if page_len == 0 {
-                    break;
-                }
-                collected.extend(page);
-                if collected.len() >= MAX_TOTAL {
-                    collected.truncate(MAX_TOTAL);
-                    break;
-                }
-                if (page_len as u32) < PAGE_SIZE {
-                    break;
-                }
-                offset = offset.saturating_add(PAGE_SIZE);
-            }
-            Err(e) => {
-                warn!(
-                    error = %e,
-                    "media-fallback: getActiveNodes failed; keeping prior snapshot"
-                );
-                let read = state.candidates.read().await;
-                return read
-                    .as_ref()
-                    .map(|s| s.entries.clone())
-                    .unwrap_or_default();
-            }
-        }
-    }
-
     let now_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let staleness_cutoff = now_unix.saturating_sub(state.peer_staleness_secs);
+    let nodes = match sc_views::list_active_nodes(
+        &state.http,
+        &state.klever_node_url,
+        &state.contract_address,
+        staleness_cutoff.max(1),
+    )
+    .await
+    {
+        Ok(nodes) => nodes,
+        Err(e) => {
+            warn!(
+                error = %e,
+                "media-fallback: getActiveNodes failed; keeping prior snapshot"
+            );
+            // Wait before the next try. Otherwise every media miss would
+            // ask an RPC that may be refusing us for asking too much.
+            let mut write = state.candidates.write().await;
+            let snap = write.get_or_insert_with(|| CandidateSnapshot {
+                renew_at: Instant::now(),
+                entries: Vec::new(),
+            });
+            // Never shortens what a concurrent refresh has just read.
+            snap.renew_at = snap.renew_at.max(after(ttl.min(RETRY_AFTER_FAILURE)));
+            return snap.entries.clone();
+        }
+    };
 
-    // Filter + self-exclude.
     let self_addr = &state.self_address;
-    let addresses: Vec<String> = collected
-        .into_iter()
-        .filter(|n| {
-            &n.address != self_addr
-                && n.last_anchor_at > 0
-                && n.last_anchor_at >= staleness_cutoff
-        })
-        .map(|n| n.address)
-        .collect();
+    let addresses: Vec<String> =
+        nodes.into_iter().map(|n| n.address).filter(|a| a != self_addr).collect();
 
     let entries = resolve_endpoints(storage, &addresses, now_unix);
 
@@ -503,7 +487,7 @@ async fn ensure_snapshot(
     // state within the TTL window.
     let mut write = state.candidates.write().await;
     *write = Some(CandidateSnapshot {
-        generated_at: Instant::now(),
+        renew_at: after(ttl),
         entries: entries.clone(),
     });
     entries
@@ -710,6 +694,42 @@ mod ssrf_range_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A refusing RPC is asked once per pause, not once per media miss.
+    #[tokio::test]
+    async fn a_refusing_rpc_is_not_asked_again_at_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let app = axum::Router::new().route("/vm/query", axum::routing::post(move || {
+            seen.fetch_add(1, Ordering::SeqCst);
+            async { r#"{"error":"too many requests"}"# }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let state = MediaFallbackState::new(
+            MediaConfig::default(), "klv1self".into(), url, "klv1contract".into(), 3600,
+        ).unwrap();
+        let dir = tempfile::TempDir::new().unwrap();
+        let storage = Storage::open(dir.path()).unwrap();
+        for _ in 0..5 {
+            assert!(ensure_snapshot(&state, &storage).await.is_empty());
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        // The pause is over: asked again, and known entries stay in use.
+        let entry = CandidateEntry {
+            address: "klv1other".into(),
+            api_endpoint: "https://node.example.org".into(),
+            transport: TransportKind::Clearnet,
+        };
+        *state.candidates.write().await =
+            Some(CandidateSnapshot { renew_at: Instant::now(), entries: vec![entry] });
+        for _ in 0..5 {
+            assert_eq!(ensure_snapshot(&state, &storage).await.len(), 1);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
 
     #[test]
     fn classify_accepts_public_https() {

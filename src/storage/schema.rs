@@ -706,6 +706,9 @@ pub mod state_keys {
     /// (l2-node 0.155.0). A later start with a different pair refuses to
     /// run instead of mixing two networks' state in one store.
     pub const CHAIN_BINDING: &[u8] = b"chain_binding";
+    /// Which row of the peer book was written for which registered operator
+    /// (JSON, l2-node 0.165.0): each holds one (`network::sc_discovery`).
+    pub const SC_PEER_ROWS: &[u8] = b"sc_peer_rows";
     /// Sentinel: set to 1 once the first repair pass has filled
     /// `ANCHORED_STATE` from the SC (l2-node 0.148.0). Sealing waits for it.
     pub const ANCHORED_STATE_MIGRATED_V1: &[u8] = b"migration_anchored_state_v1";

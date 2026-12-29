@@ -604,6 +604,11 @@ pub struct NetworkService {
     /// can detect total isolation (zero peers identified ⇒ tier 1 +
     /// tier 2 came up empty ⇒ fire SC fan-out).
     identify_success_count: Arc<AtomicU64>,
+    /// When the peers of the book were last dialed.
+    last_book_dial: Option<Instant>,
+    /// Peers being dialed from the book. Many of them may be gone or invented,
+    /// so a failure is nothing the operator has to look at.
+    book_dials: HashSet<PeerId>,
     /// Snapshot of peer IDs present in `PEER_DIRECTORY` at startup —
     /// used to classify Identify::Received events as `book` tier
     /// (spec 13 §4.1). Not updated after startup: peers persisted
@@ -3093,6 +3098,8 @@ impl NetworkService {
             startup_book_peer_ids,
             config_peer_ids,
             sc_added_peer_ids,
+            last_book_dial: None,
+            book_dials: HashSet::new(),
             publish_failure_counters,
             mesh_stats,
             alert_event_tx,
@@ -4681,6 +4688,7 @@ impl NetworkService {
                 endpoint,
                 ..
             } => {
+                self.book_dials.remove(&peer_id);
                 let total_peers = self.swarm.connected_peers().count();
                 self.peer_count.store(total_peers as u32, Ordering::Relaxed);
                 // B4 peer-telemetry (0.48.4): track this connection's
@@ -4773,11 +4781,15 @@ impl NetworkService {
                 error,
                 ..
             } => {
-                warn!(
-                    peer = ?peer_id,
-                    error = %error,
-                    "Outgoing connection failed"
-                );
+                if peer_id.is_some_and(|id| self.book_dials.remove(&id)) {
+                    debug!(peer = ?peer_id, error = %error, "Known peer not reachable");
+                } else {
+                    warn!(
+                        peer = ?peer_id,
+                        error = %error,
+                        "Outgoing connection failed"
+                    );
+                }
             }
 
             SwarmEvent::IncomingConnectionError {
@@ -4856,13 +4868,17 @@ impl NetworkService {
 
     /// Load persisted peer addresses from storage and dial them.
     ///
-    /// Called once at startup to reconnect to previously-known peers
-    /// without relying on bootstrap nodes.
+    /// Called at startup, when the registry gave new addresses, and while the
+    /// node has hardly any peers. Each call tries others if there are many:
+    /// a fixed choice could consist of dead or invented peers for ever.
     fn dial_persisted_peers(&mut self) {
-        let entries = match self.storage.prefix_iter_cf(
+        // Cap to prevent dialing too many at once.
+        const MAX_DIALS: usize = 64;
+        self.last_book_dial = Some(Instant::now());
+        let mut entries = match self.storage.prefix_iter_cf(
             crate::storage::schema::cf::PEER_DIRECTORY,
             Self::PEER_ADDR_PREFIX,
-            64, // cap to prevent dialing too many at once
+            256,
         ) {
             Ok(e) => e,
             Err(e) => {
@@ -4873,6 +4889,12 @@ impl NetworkService {
 
         if entries.is_empty() {
             return;
+        }
+        let known = entries.len();
+        {
+            use rand::seq::SliceRandom;
+            entries.shuffle(&mut rand::thread_rng());
+            entries.truncate(MAX_DIALS);
         }
 
         let mut dialed = 0u32;
@@ -4910,14 +4932,17 @@ impl NetworkService {
                 None => addr.clone().into(),
             };
             match self.swarm.dial(opts) {
-                Ok(()) => dialed += 1,
+                Ok(()) => {
+                    dialed += 1;
+                    self.book_dials.extend(peer_id);
+                }
                 Err(libp2p::swarm::DialError::DialPeerConditionFalse(_)) => {}
                 Err(e) => debug!(addr = %addr, error = %e, "Failed to dial persisted peer"),
             }
         }
 
         if dialed > 0 {
-            info!(dialed, stored = entries.len(), "Dialing persisted peers from previous session");
+            info!(dialed, known, "Dialing known peers");
         }
     }
 
@@ -4952,6 +4977,13 @@ impl NetworkService {
                     }
                 }
             }
+        }
+
+        // Fewer than two: a single peer may be a hostile one that wants to be
+        // the only one (same reasoning as the stall trigger of sc_discovery).
+        const BOOK_REDIAL_PAUSE: Duration = Duration::from_secs(120);
+        if peer_count < 2 && self.last_book_dial.is_none_or(|at| at.elapsed() >= BOOK_REDIAL_PAUSE) {
+            self.dial_persisted_peers();
         }
 
         // Always attempt Kademlia bootstrap regardless of peer count.

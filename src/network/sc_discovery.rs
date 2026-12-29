@@ -25,8 +25,7 @@
 //!     operator churn (new registrations, paused nodes, unregistrations).
 //!
 //! Flow per run:
-//!   1. Page `getActiveNodes(offset, limit)` from the SC (limit = 64,
-//!      capped at `MAX_SC_DISCOVERY_TOTAL` across all pages).
+//!   1. Read all pages of `getActiveNodes` from the SC.
 //!   2. Filter each returned `(address, lastAnchorAt)` tuple:
 //!      - Skip if `lastAnchorAt < (now - PEER_STALENESS_THRESHOLD)`
 //!        (default 7 days per spec 13 §7).
@@ -53,7 +52,7 @@
 //! At realistic scale (≤ 100 registered nodes, 1h cadence) total view-
 //! call load is ≤ ~200 calls/hour, well within Klever RPC budgets.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -63,6 +62,7 @@ use tokio::sync::{broadcast, mpsc};
 use tracing::{debug, info, warn};
 
 use crate::chain::sc_views;
+use crate::storage::schema::{cf, state_keys};
 use crate::notifications::alerts::{AlertEvent, AlertEventSender, AlertType};
 use crate::storage::rocks::Storage;
 
@@ -73,14 +73,16 @@ pub const BOOTSTRAP_SC_FALLBACK_BOOK_THRESHOLD: usize = 3;
 /// Steady-state cadence for the periodic refresh fan-out.
 pub const BOOTSTRAP_SC_REFRESH_INTERVAL: Duration = Duration::from_secs(3600);
 
-/// Max addresses kept across all paginated SC pages in a single run.
+/// Max nodes whose addresses are read in a single run, chosen at random.
 /// Matches the `PEER_DIRECTORY` cap so we never persist more than the
 /// book can hold.
 pub const MAX_SC_DISCOVERY_TOTAL: usize = 256;
 
-/// Page size for `getActiveNodes` — must match the SC's
-/// `GET_ACTIVE_NODES_MAX_LIMIT = 64`.
-const PAGE_SIZE: u32 = 64;
+/// Rows of the peer book, shared with `NetworkService::persist_peer_addr`.
+const PEER_DIRECTORY_CAP: usize = 256;
+
+/// Time to read the published addresses of all candidates.
+const METADATA_READ_TIME: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// Spec 13 §4.3 stall trigger window. If no successful Identify from
 /// tier 1 / tier 2 fires within this window, sc_discovery runs an
@@ -149,13 +151,12 @@ pub struct ScDiscovery {
     /// handles the "all bootstrap peers unreachable" recovery.
     bootstrap_nodes_empty: bool,
     /// Per-fan-out cap on candidates evaluated. Default 5
-    /// (`[network.sc_discovery] max_candidates`). The `getActiveNodes`
-    /// pagination still pulls up to `MAX_SC_DISCOVERY_TOTAL = 256`
-    /// total, but after the staleness / self-exclusion filter the
+    /// (`[network.sc_discovery] max_candidates`). The whole registry is
+    /// listed, but after the staleness / self-exclusion filter the
     /// list is truncated to this cap before per-candidate metadata
     /// fetches — keeps the cold-start initial dial set small while
     /// preserving the larger candidate pool for the steady-state 1h
-    /// refresh (which uses `usize::MAX` as cap).
+    /// refresh (which is capped by `MAX_SC_DISCOVERY_TOTAL` only).
     cold_start_max_candidates: usize,
     /// Audit final pre-mainnet W35: shared with `ChainScanner`/
     /// `StateAnchorer`/`MetadataReconciler` — see
@@ -395,52 +396,25 @@ impl ScDiscovery {
         };
         let staleness_cutoff = now.saturating_sub(self.peer_staleness_secs);
 
-        // Paginate getActiveNodes. Cap total across all pages at
-        // MAX_SC_DISCOVERY_TOTAL to stay within the peer book's own
-        // 256-entry cap.
-        let mut offset: u32 = 0;
-        let mut collected: Vec<sc_views::ActiveNode> = Vec::new();
-        loop {
-            match sc_views::get_active_nodes(
-                &self.http,
-                &self.klever_node_url,
-                &self.contract_address,
-                offset,
-                PAGE_SIZE,
-            )
-            .await
-            {
-                Ok(page) => {
-                    let now_ms = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_millis() as u64;
-                    self.klever_health.store(now_ms, Ordering::Relaxed);
-                    let page_len = page.len();
-                    if page_len == 0 {
-                        break;
-                    }
-                    collected.extend(page);
-                    if collected.len() >= MAX_SC_DISCOVERY_TOTAL {
-                        collected.truncate(MAX_SC_DISCOVERY_TOTAL);
-                        break;
-                    }
-                    if (page_len as u32) < PAGE_SIZE {
-                        // Short page = last page.
-                        break;
-                    }
-                    offset = offset.saturating_add(PAGE_SIZE);
-                }
-                Err(e) => {
-                    debug!(
-                        error = %e,
-                        offset,
-                        "sc_discovery: getActiveNodes failed; aborting this run"
-                    );
-                    return 0;
-                }
+        let collected = match sc_views::list_active_nodes(
+            &self.http,
+            &self.klever_node_url,
+            &self.contract_address,
+            0,
+        )
+        .await
+        {
+            Ok(nodes) => nodes,
+            Err(e) => {
+                debug!(error = %e, "sc_discovery: getActiveNodes failed; aborting this run");
+                return 0;
             }
-        }
+        };
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        self.klever_health.store(now_ms, Ordering::Relaxed);
 
         if collected.is_empty() {
             debug!("sc_discovery: SC returned 0 active nodes");
@@ -456,22 +430,8 @@ impl ScDiscovery {
         // surfaced it as redundant RPC load with near-zero security
         // value and meaningful liveness cost (one slow Klever endpoint
         // could stall the loop for minutes).
-        let mut candidates: Vec<sc_views::ActiveNode> = Vec::with_capacity(collected.len());
-        for node in collected {
-            if node.address == self.self_address {
-                continue;
-            }
-            if node.last_anchor_at == 0 || node.last_anchor_at < staleness_cutoff {
-                debug!(
-                    address = %node.address,
-                    last_anchor_at = node.last_anchor_at,
-                    cutoff = staleness_cutoff,
-                    "sc_discovery: skipping stale entry"
-                );
-                continue;
-            }
-            candidates.push(node);
-        }
+        let (mut candidates, rank) =
+            anchoring_nodes(collected, &self.self_address, staleness_cutoff);
 
         if candidates.is_empty() {
             debug!("sc_discovery: 0 candidates survived filtering");
@@ -480,15 +440,16 @@ impl ScDiscovery {
 
         // Apply caller-supplied cap on candidates evaluated. Cold-start
         // passes a small cap (default 5) for a focused initial dial
-        // set; steady-state passes `usize::MAX`.
+        // set; steady-state passes `usize::MAX`, which the size of the
+        // peer book limits.
         //
         // Security Audit W3 (0.46.5): randomize before truncating so
         // a coordinated attacker who controls early `getActiveNodes`
         // ordering (e.g., by registering + anchoring first) cannot
         // deterministically dominate every fresh node's cold-start
-        // dial set with a 5-node clique. Steady-state (`usize::MAX`
-        // cap) is unaffected — every node is evaluated regardless of
-        // order.
+        // dial set with a 5-node clique.
+        let uncapped = max_candidates == usize::MAX;
+        let max_candidates = max_candidates.min(MAX_SC_DISCOVERY_TOTAL);
         if candidates.len() > max_candidates {
             use rand::seq::SliceRandom;
             candidates.shuffle(&mut rand::thread_rng());
@@ -498,26 +459,27 @@ impl ScDiscovery {
                 "sc_discovery: shuffling + capping candidate set"
             );
             candidates.truncate(max_candidates);
+            candidates.sort_by_key(|n| rank.get(&n.address).copied());
         }
 
         info!(
             count = candidates.len(),
-            uncapped = (max_candidates == usize::MAX),
+            uncapped,
             "sc_discovery: fetched candidate set, fetching metadata"
         );
 
         // Fetch metadata per candidate, parse multiaddrs, persist.
-        let mut persisted_count = 0usize;
-        let mut new_addresses: HashMap<String, Vec<Multiaddr>> = HashMap::new();
-        for node in &candidates {
-            let multiaddrs = match sc_views::get_node_metadata(
-                &self.http,
-                &self.klever_node_url,
-                &self.contract_address,
-                &node.address,
-            )
-            .await
-            {
+        let mut published: Vec<(String, Vec<Multiaddr>)> = Vec::new();
+        let read = sc_views::get_metadata_of(
+            &self.http,
+            &self.klever_node_url,
+            &self.contract_address,
+            candidates,
+            std::time::Instant::now() + METADATA_READ_TIME,
+        )
+        .await;
+        for (node, multiaddrs) in read {
+            let multiaddrs = match multiaddrs {
                 Ok(addrs) => addrs,
                 Err(e) => {
                     debug!(
@@ -528,13 +490,9 @@ impl ScDiscovery {
                     continue;
                 }
             };
-            if multiaddrs.is_empty() {
-                // Operator deliberately did not publish a public
-                // endpoint (spec 13 §6 privacy profile) — they
-                // contribute to quorum without contributing to
-                // discovery. Skip silently.
-                continue;
-            }
+            // An empty list is deliberate (spec 13 §6 privacy profile): the
+            // operator contributes to quorum without contributing to
+            // discovery.
             let mut parsed: Vec<Multiaddr> = Vec::with_capacity(multiaddrs.len());
             for s in multiaddrs {
                 match s.parse::<Multiaddr>() {
@@ -550,9 +508,7 @@ impl ScDiscovery {
                     ),
                 }
             }
-            if !parsed.is_empty() {
-                new_addresses.insert(node.address.clone(), parsed);
-            }
+            published.push((node.address, parsed));
         }
 
         // `PEER_DIRECTORY` holds ONE address per peer (`pa:<peer_id>`), so
@@ -561,13 +517,8 @@ impl ScDiscovery {
         // (tcp → quic → tcp…), re-triggering a redial each time; with an
         // onion address published last, Tor-less nodes could no longer
         // reach a dual-stack peer at all.
-        for (addr_str, multiaddrs) in &new_addresses {
-            if let Some(multiaddr) = preferred_multiaddr(multiaddrs) {
-                if self.persist_multiaddr(addr_str, multiaddr) {
-                    persisted_count += 1;
-                }
-            }
-        }
+        let from_candidates = published.iter().filter(|(_, m)| !m.is_empty()).count();
+        let persisted_count = self.update_peer_book(&published, &rank);
 
         if persisted_count == 0 {
             debug!("sc_discovery: no new multiaddrs persisted");
@@ -576,7 +527,7 @@ impl ScDiscovery {
 
         info!(
             persisted = persisted_count,
-            from_candidates = new_addresses.len(),
+            from_candidates,
             "sc_discovery: persisted new multiaddrs from SC registry"
         );
 
@@ -597,11 +548,192 @@ impl ScDiscovery {
                 format!(
                     "SC peer-discovery fallback engaged: persisted {} multiaddr(s) from {} registry entries",
                     persisted_count,
-                    new_addresses.len()
+                    from_candidates
                 ),
             );
         }
         persisted_count
+    }
+
+    /// Bring the peer book in line with what the operators publish now, and
+    /// return the number of new or changed rows.
+    ///
+    /// Nobody proves that a published PeerId exists, so each operator holds
+    /// ONE row: a new PeerId replaces the previous one. Otherwise a single
+    /// registration could fill the book with invented peers over time, and
+    /// restarted nodes would find nobody. `published` is in registry order and
+    /// has only the operators whose addresses could be read in this run;
+    /// `listed` holds every operator that still anchors and its position. One
+    /// that stopped must not be in it, or its old address would stay for good.
+    fn update_peer_book(
+        &self,
+        published: &[(String, Vec<Multiaddr>)],
+        listed: &HashMap<String, usize>,
+    ) -> usize {
+        let mut held = self.load_held_rows();
+        let before = held.clone();
+        if self.peer_book_len() >= PEER_DIRECTORY_CAP {
+            self.make_room(&mut held, published, listed);
+        }
+        let read_now: HashSet<&str> = published.iter().map(|(owner, _)| owner.as_str()).collect();
+        let mut claimed: HashSet<PeerId> = HashSet::new();
+        let mut changed = 0;
+        for (owner, multiaddrs) in published {
+            let chosen = preferred_multiaddr(multiaddrs)
+                .and_then(|m| Some((peer_id_of(m)?, m)))
+                .filter(|(peer, _)| !claimed.contains(peer))
+                .filter(|(peer, _)| {
+                    // An operator that could not be read this time keeps its peer.
+                    let peer = peer.to_string();
+                    let position = listed.get(owner);
+                    !held.iter().any(|(other, row)| {
+                        row.peer == peer
+                            && !read_now.contains(other.as_str())
+                            && listed.get(other).is_some_and(|p| position.is_none_or(|own| p < own))
+                    })
+                });
+            let Some((peer, multiaddr)) = chosen else {
+                self.release_row(&mut held, owner);
+                continue;
+            };
+            claimed.insert(peer);
+            if held.get(owner).is_some_and(|row| row.peer != peer.to_string()) {
+                self.release_row(&mut held, owner);
+            }
+            changed += usize::from(self.claim_row(&mut held, owner, &peer, multiaddr));
+        }
+        // Keeps the record as small as the registry and the book are.
+        held.retain(|owner, row| listed.contains_key(owner) || self.row_is(&row.peer, &row.multiaddr));
+        if held != before {
+            match serde_json::to_vec(&held) {
+                Ok(json) => {
+                    if let Err(e) = self.storage.put_cf(cf::NODE_STATE, state_keys::SC_PEER_ROWS, &json) {
+                        warn!(error = %e, "sc_discovery: failed to save who published which peer");
+                    }
+                }
+                Err(e) => warn!(error = %e, "sc_discovery: failed to encode the published peers"),
+            }
+        }
+        changed
+    }
+
+    /// Drop rows from a full book that are still worth a try, but not at the
+    /// cost of a current one: those of operators that left, and those written
+    /// from the registry before it was recorded for whom.
+    fn make_room(
+        &self,
+        held: &mut BTreeMap<String, HeldRow>,
+        published: &[(String, Vec<Multiaddr>)],
+        listed: &HashMap<String, usize>,
+    ) {
+        let gone: Vec<String> =
+            held.keys().filter(|owner| !listed.contains_key(*owner)).cloned().collect();
+        for owner in gone {
+            self.release_row(held, &owner);
+        }
+        let mut current: HashSet<String> = held.values().map(|row| row.peer.clone()).collect();
+        current.extend(
+            published
+                .iter()
+                .filter_map(|(_, addrs)| preferred_multiaddr(addrs).and_then(peer_id_of))
+                .map(|peer| peer.to_string()),
+        );
+        let rows = self
+            .storage
+            .prefix_iter_cf(cf::PEER_DIRECTORY, PEER_ADDR_PREFIX, PEER_DIRECTORY_CAP + 1)
+            .unwrap_or_default();
+        for (key, value) in rows {
+            // Rows learned by connecting have no `/p2p/` part.
+            let from_registry = std::str::from_utf8(&value).is_ok_and(|v| v.contains("/p2p/"));
+            let peer = key.strip_prefix(PEER_ADDR_PREFIX).and_then(|p| std::str::from_utf8(p).ok());
+            if from_registry && peer.is_some_and(|p| !current.contains(p)) {
+                if let Err(e) = self.storage.delete_cf(cf::PEER_DIRECTORY, &key) {
+                    warn!(error = %e, "sc_discovery: failed to delete an old peer");
+                }
+            }
+        }
+    }
+
+    /// Which row of the peer book was written for which operator.
+    fn load_held_rows(&self) -> BTreeMap<String, HeldRow> {
+        self.storage
+            .get_cf(cf::NODE_STATE, state_keys::SC_PEER_ROWS)
+            .ok()
+            .flatten()
+            .and_then(|json| serde_json::from_slice(&json).ok())
+            .unwrap_or_default()
+    }
+
+    fn peer_book_len(&self) -> usize {
+        self.storage
+            .prefix_iter_cf(cf::PEER_DIRECTORY, PEER_ADDR_PREFIX, PEER_DIRECTORY_CAP + 1)
+            .map(|rows| rows.len())
+            .unwrap_or(0)
+    }
+
+    /// The address the book has for `peer`.
+    fn book_row(&self, peer: &str) -> Option<String> {
+        let key = [PEER_ADDR_PREFIX, peer.as_bytes()].concat();
+        let row = self.storage.get_cf(cf::PEER_DIRECTORY, &key).ok().flatten()?;
+        String::from_utf8(row).ok()
+    }
+
+    /// Whether the book has exactly this address for `peer`. Addresses learned
+    /// by connecting are stored without `/p2p/…`, so they differ.
+    fn row_is(&self, peer: &str, multiaddr: &str) -> bool {
+        self.book_row(peer).as_deref() == Some(multiaddr)
+    }
+
+    /// Make `owner` the only holder of `peer` and write its address. Returns
+    /// whether the book changed.
+    ///
+    /// The holder is recorded even if the book has the address already or has
+    /// no room: the next run must know whose peer this is.
+    fn claim_row(
+        &self,
+        held: &mut BTreeMap<String, HeldRow>,
+        owner: &str,
+        peer: &PeerId,
+        multiaddr: &Multiaddr,
+    ) -> bool {
+        let peer = peer.to_string();
+        let previous = self.book_row(&peer);
+        let mut written_for_operator = None;
+        held.retain(|_, row| {
+            if row.peer != peer {
+                return true;
+            }
+            if previous.as_deref() == Some(row.multiaddr.as_str()) {
+                written_for_operator = Some(row.replaced.take());
+            }
+            false
+        });
+        let written = self.persist_multiaddr(owner, multiaddr);
+        let replaced = match written_for_operator {
+            Some(replaced) => replaced,
+            None if written => previous,
+            None => None,
+        };
+        held.insert(owner.to_owned(), HeldRow { peer, multiaddr: multiaddr.to_string(), replaced });
+        written
+    }
+
+    /// Give up the row held for `owner`: put back what it replaced, or delete
+    /// it. Only if it still is what was written for this operator: if the peer
+    /// connected meanwhile, the row is not this operator's any more.
+    fn release_row(&self, held: &mut BTreeMap<String, HeldRow>, owner: &str) {
+        let Some(row) = held.remove(owner) else { return };
+        if !self.row_is(&row.peer, &row.multiaddr) {
+            return;
+        }
+        let key = [PEER_ADDR_PREFIX, row.peer.as_bytes()].concat();
+        let result = match &row.replaced {
+            Some(replaced) => self.storage.put_cf(cf::PEER_DIRECTORY, &key, replaced.as_bytes()),
+            None => self.storage.delete_cf(cf::PEER_DIRECTORY, &key),
+        };
+        if let Err(e) = result {
+            warn!(error = %e, "sc_discovery: failed to give up a replaced peer");
+        }
     }
 
     /// Write a multiaddr to `PEER_DIRECTORY` under the shared `pa:`
@@ -615,13 +747,7 @@ impl ScDiscovery {
     /// component; if missing, the entry is skipped (a multiaddr
     /// without a peer ID can't be dialed productively by libp2p).
     fn persist_multiaddr(&self, owner_addr: &str, multiaddr: &Multiaddr) -> bool {
-        let peer_id = multiaddr.iter().find_map(|proto| {
-            if let libp2p::multiaddr::Protocol::P2p(id) = proto {
-                Some(id)
-            } else {
-                None
-            }
-        });
+        let peer_id = peer_id_of(multiaddr);
         let Some(peer_id) = peer_id else {
             debug!(
                 owner = ?owner_addr,
@@ -654,7 +780,7 @@ impl ScDiscovery {
             return false;
         }
 
-        let cf = crate::storage::schema::cf::PEER_DIRECTORY;
+        let cf = cf::PEER_DIRECTORY;
 
         // Enforce the same 256-entry cap that `NetworkService::persist_peer_addr`
         // uses. Without this guard, on-chain registry churn could
@@ -662,12 +788,7 @@ impl ScDiscovery {
         // floods setNodeMetadata refreshes — Security Audit W1).
         // Check cap BEFORE the per-key get below so a full book
         // short-circuits cheaply.
-        const PEER_DIRECTORY_CAP: usize = 256;
-        let existing_count = self
-            .storage
-            .prefix_iter_cf(cf, PEER_ADDR_PREFIX, PEER_DIRECTORY_CAP + 1)
-            .map(|e| e.len())
-            .unwrap_or(0);
+        let existing_count = self.peer_book_len();
 
         let mut key = Vec::with_capacity(PEER_ADDR_PREFIX.len() + 64);
         key.extend_from_slice(PEER_ADDR_PREFIX);
@@ -776,6 +897,49 @@ impl ScDiscovery {
     }
 }
 
+/// The other nodes that still anchor, and the position of each in the
+/// registry: the earlier of two operators that name the same peer wins.
+fn anchoring_nodes(
+    registered: Vec<sc_views::ActiveNode>,
+    self_address: &str,
+    staleness_cutoff: u64,
+) -> (Vec<sc_views::ActiveNode>, HashMap<String, usize>) {
+    let mut nodes = registered;
+    nodes.retain(|node| {
+        let stale = node.last_anchor_at == 0 || node.last_anchor_at < staleness_cutoff;
+        if stale {
+            debug!(
+                address = %node.address,
+                last_anchor_at = node.last_anchor_at,
+                cutoff = staleness_cutoff,
+                "sc_discovery: skipping stale entry"
+            );
+        }
+        !stale && node.address != self_address
+    });
+    let positions = nodes.iter().enumerate().map(|(i, n)| (n.address.clone(), i)).collect();
+    (nodes, positions)
+}
+
+/// A row of the peer book, as it was written for an operator. Each peer has at
+/// most one holder.
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct HeldRow {
+    peer: String,
+    multiaddr: String,
+    /// What the book had for this peer before, if that was not written for an
+    /// operator: mostly the address the peer itself reported.
+    #[serde(default)]
+    replaced: Option<String>,
+}
+
+fn peer_id_of(multiaddr: &Multiaddr) -> Option<PeerId> {
+    multiaddr.iter().find_map(|proto| match proto {
+        libp2p::multiaddr::Protocol::P2p(id) => Some(id),
+        _ => None,
+    })
+}
+
 /// Pick the one multiaddr to persist for a peer from its published list:
 /// the first clearnet address (publish order), else the first overlay
 /// (onion/i2p) address. Addresses without `/p2p/<peer_id>` or that fail
@@ -830,6 +994,178 @@ mod tests {
         list.iter()
             .map(|s| format!("{s}/p2p/{peer}").parse().unwrap())
             .collect()
+    }
+
+    fn discovery() -> (ScDiscovery, tempfile::TempDir) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (tx, _rx) = mpsc::channel(1);
+        let d = ScDiscovery::new(
+            "http://127.0.0.1:1".into(), "klv1c".into(), Storage::open(dir.path()).unwrap(), "klv1self".into(),
+            tx, None, Default::default(), Default::default(), 604_800, Duration::from_secs(1), true, 5,
+            Default::default(),
+        )
+        .unwrap();
+        (d, dir)
+    }
+
+    fn at(host: &str, peer: &PeerId) -> Vec<Multiaddr> {
+        addrs(peer, &[&format!("/dns4/{host}.example.org/tcp/1")])
+    }
+
+    fn publish(d: &ScDiscovery, all: &[(&str, Vec<Multiaddr>)]) -> usize {
+        let listed = all.iter().enumerate().map(|(i, (o, _))| (o.to_string(), i)).collect();
+        let all: Vec<_> = all.iter().map(|(o, m)| (o.to_string(), m.clone())).collect();
+        d.update_peer_book(&all, &listed)
+    }
+
+    fn row(d: &ScDiscovery, peer: &PeerId) -> Option<String> {
+        let key = [PEER_ADDR_PREFIX, peer.to_string().as_bytes()].concat();
+        d.storage.get_cf(cf::PEER_DIRECTORY, &key).unwrap().map(|v| String::from_utf8(v).unwrap())
+    }
+
+    #[test]
+    fn one_operator_holds_one_row_however_often_it_changes() {
+        let (d, _dir) = discovery();
+        let honest = PeerId::random();
+        for _ in 0..300 {
+            let invented = PeerId::random();
+            publish(&d, &[("honest", at("h", &honest)), ("hostile", at("x", &invented))]);
+            assert!(row(&d, &invented).is_some());
+        }
+        assert_eq!(d.peer_book_len(), 2);
+        assert!(row(&d, &honest).is_some());
+        // Unchanged: nothing to do. Withdrawn: the row goes.
+        assert_eq!(publish(&d, &[("honest", at("h", &honest))]), 0);
+        publish(&d, &[("honest", at("h", &honest)), ("hostile", vec![])]);
+        assert_eq!(d.peer_book_len(), 1);
+    }
+
+    #[test]
+    fn a_later_operator_cannot_take_over_a_registered_peer() {
+        let (d, _dir) = discovery();
+        let peer = PeerId::random();
+        publish(&d, &[("first", at("real", &peer))]);
+        for _ in 0..3 {
+            assert_eq!(publish(&d, &[("first", at("real", &peer)), ("thief", at("dead", &peer))]), 0);
+            assert!(row(&d, &peer).unwrap().contains("real"));
+        }
+        // The thief moves on; the row stays.
+        publish(&d, &[("first", at("real", &peer)), ("thief", at("dead", &PeerId::random()))]);
+        assert!(row(&d, &peer).unwrap().contains("real"));
+    }
+
+    #[test]
+    fn a_row_learned_from_the_peer_itself_is_not_deleted() {
+        let (d, _dir) = discovery();
+        let peer = PeerId::random();
+        publish(&d, &[("op", at("a", &peer))]);
+        // As `persist_peer_addr` writes it after a connection.
+        let key = [PEER_ADDR_PREFIX, peer.to_string().as_bytes()].concat();
+        d.storage.put_cf(cf::PEER_DIRECTORY, &key, b"/ip4/8.8.8.8/tcp/1").unwrap();
+        publish(&d, &[("op", at("b", &PeerId::random()))]);
+        assert_eq!(row(&d, &peer).unwrap(), "/ip4/8.8.8.8/tcp/1");
+    }
+
+    fn learn(d: &ScDiscovery, peer: &PeerId, address: &str) {
+        let key = [PEER_ADDR_PREFIX, peer.to_string().as_bytes()].concat();
+        d.storage.put_cf(cf::PEER_DIRECTORY, &key, address.as_bytes()).unwrap();
+    }
+
+    #[test]
+    fn an_operator_that_could_not_be_read_keeps_its_peer() {
+        // Also if the book already had the same address from a connection.
+        for learned in [false, true] {
+            let (d, _dir) = discovery();
+            let peer = PeerId::random();
+            if learned {
+                learn(&d, &peer, "/dns4/real.example.org/tcp/1");
+            }
+            publish(&d, &[("first", at("real", &peer))]);
+            let listed: HashMap<String, usize> = [("first".into(), 0), ("thief".into(), 1)].into();
+            let only_thief = [("thief".to_string(), at("dead", &peer))];
+            assert_eq!(d.update_peer_book(&only_thief, &listed), 0);
+            assert!(row(&d, &peer).unwrap().contains("real"));
+            // Once the operator has left, the peer is free.
+            let listed: HashMap<String, usize> = [("thief".into(), 0)].into();
+            assert_eq!(d.update_peer_book(&only_thief, &listed), 1);
+        }
+    }
+
+    #[test]
+    fn an_operator_that_stopped_anchoring_does_not_block_its_peer() {
+        let (d, _dir) = discovery();
+        let peer = PeerId::random();
+        publish(&d, &[("old", at("before", &peer))]);
+        let node = |address: &str, last_anchor_at| sc_views::ActiveNode {
+            address: address.into(),
+            last_anchor_at,
+        };
+        let (nodes, listed) = anchoring_nodes(
+            vec![node("never", 0), node("old", 99), node("klv1self", 200), node("new", 100)],
+            "klv1self",
+            100,
+        );
+        assert_eq!(nodes.iter().map(|n| n.address.as_str()).collect::<Vec<_>>(), ["new"]);
+        assert_eq!(d.update_peer_book(&[("new".into(), at("now", &peer))], &listed), 1);
+        assert!(row(&d, &peer).unwrap().contains("now"));
+    }
+
+    #[test]
+    fn the_operator_listed_first_gets_its_peer_back() {
+        let (d, _dir) = discovery();
+        let peer = PeerId::random();
+        let listed: HashMap<String, usize> = [("first".into(), 0), ("thief".into(), 1)].into();
+        // The first run could not read the real operator.
+        d.update_peer_book(&[("thief".to_string(), at("dead", &peer))], &listed);
+        let both = [("first", at("real", &peer)), ("thief", at("dead", &peer))];
+        assert_eq!(publish(&d, &both), 1);
+        assert!(row(&d, &peer).unwrap().contains("real"));
+        assert_eq!(d.load_held_rows().len(), 1);
+    }
+
+    #[test]
+    fn giving_up_a_row_restores_what_the_peer_reported() {
+        let (d, _dir) = discovery();
+        let peer = PeerId::random();
+        learn(&d, &peer, "/ip4/8.8.8.8/tcp/1");
+        // Several addresses and a change of the operator in between.
+        publish(&d, &[("a", at("one", &peer))]);
+        publish(&d, &[("a", at("two", &peer))]);
+        publish(&d, &[("b", at("three", &peer)), ("a", at("two", &peer))]);
+        assert!(row(&d, &peer).unwrap().contains("three"));
+        publish(&d, &[("b", vec![]), ("a", vec![])]);
+        assert_eq!(row(&d, &peer).unwrap(), "/ip4/8.8.8.8/tcp/1");
+        assert!(d.load_held_rows().is_empty());
+    }
+
+    #[test]
+    fn a_full_book_drops_old_rows_without_a_holder() {
+        let (d, _dir) = discovery();
+        let learned = PeerId::random();
+        learn(&d, &learned, "/ip4/8.8.8.8/tcp/1");
+        for _ in 1..PEER_DIRECTORY_CAP {
+            let invented = PeerId::random();
+            learn(&d, &invented, &format!("/dns4/x.example.org/tcp/1/p2p/{invented}"));
+        }
+        let new = PeerId::random();
+        assert_eq!(publish(&d, &[("new", at("n", &new))]), 1);
+        assert!(row(&d, &new).is_some() && row(&d, &learned).is_some());
+        assert_eq!(d.peer_book_len(), 2);
+    }
+
+    #[test]
+    fn a_full_book_makes_room_by_dropping_operators_that_left() {
+        let (d, _dir) = discovery();
+        let peers: Vec<PeerId> = (0..PEER_DIRECTORY_CAP).map(|_| PeerId::random()).collect();
+        let owners: Vec<String> = (0..PEER_DIRECTORY_CAP).map(|i| format!("op{i}")).collect();
+        let all: Vec<_> = owners.iter().zip(&peers).map(|(o, p)| (o.as_str(), at("n", p))).collect();
+        assert_eq!(publish(&d, &all), PEER_DIRECTORY_CAP);
+        let new = PeerId::random();
+        let mut next = all[1..].to_vec();
+        next.push(("new", at("n", &new)));
+        assert_eq!(publish(&d, &next), 1);
+        assert!(row(&d, &new).is_some() && row(&d, &peers[0]).is_none());
+        assert_eq!(d.peer_book_len(), PEER_DIRECTORY_CAP);
     }
 
     #[test]

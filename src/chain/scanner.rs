@@ -2027,11 +2027,10 @@ impl ChainScanner {
             Ok(v) => v,
             Err(e) => {
                 warn!(channel_id, error = %e, "sweep_channel_verification: getChannelCreator call failed");
-                // An RPC WAS attempted — still counts against budget, and
-                // not "deferred": a transport error isn't a cooldown, so
-                // there's nothing to protect from a premature high-water
-                // advance beyond the ordinary retry-next-tick behavior.
-                return VerifyStep { rpc_calls: 1, deferred: false };
+                // An RPC WAS attempted — still counts against budget.
+                // Deferred: nothing was learned about this id, so Lane 1
+                // must look at it again instead of leaving it to Lane 3.
+                return VerifyStep { rpc_calls: 1, deferred: true };
             }
         };
 
@@ -2296,7 +2295,7 @@ impl ChainScanner {
 /// Result of one `ChainScanner::verify_one_channel_creator` call.
 ///
 /// `deferred` (round 6, security finding S2) distinguishes "this id was
-/// skipped by a cooldown, and a later pass MUST still reach it" from
+/// skipped by a cooldown or could not be read, and a later pass MUST still reach it" from
 /// "this id has a genuinely stable answer for now, safe to advance
 /// past." Lane 1 (priority) uses this to avoid advancing
 /// `CHANNEL_VERIFY_HIGH_WATER` past a deferred id — an id can carry
