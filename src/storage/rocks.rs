@@ -5131,6 +5131,7 @@ impl Storage {
         batch.put_cf(&side, &side_key, []);
         drop((pending, markers, verified, side));
         self.write_batch(batch)?;
+        #[allow(deprecated)] // `try_update` in new Rust versions, unknown to older ones
         let _ = self.pending_deletions.count.fetch_update(
             std::sync::atomic::Ordering::AcqRel,
             std::sync::atomic::Ordering::Acquire,
@@ -5189,6 +5190,7 @@ impl Storage {
         }
         drop((pending, messages, state));
         self.write_batch(batch)?;
+        #[allow(deprecated)] // `try_update` in new Rust versions, unknown to older ones
         let _ = self.pending_deletions.count.fetch_update(
             std::sync::atomic::Ordering::AcqRel,
             std::sync::atomic::Ordering::Acquire,

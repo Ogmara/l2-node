@@ -40,6 +40,8 @@ pub async fn dashboard_ws(
     Extension(state): Extension<Arc<AppState>>,
 ) -> impl IntoResponse {
     // Atomically increment if under limit (prevents race between check and increment)
+    // `fetch_update` is called `try_update` in new Rust versions, which older ones don't know.
+    #[allow(deprecated)]
     let acquired = WS_CONNECTIONS.fetch_update(
         std::sync::atomic::Ordering::Relaxed,
         std::sync::atomic::Ordering::Relaxed,

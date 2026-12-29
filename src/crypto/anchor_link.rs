@@ -11,13 +11,18 @@
 //!   wallet that was replaced, also after a theft, could present the old
 //!   statement for ever and collect logins that are valid at the node.
 
-use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
+use ed25519_dalek::SigningKey;
+#[cfg(test)]
+use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
-use super::signing::{sign_klever_message, verify_klever_message};
-use super::{address_to_verifying_key, compute_node_id, pubkey_to_address, CryptoError};
+use super::signing::sign_klever_message;
+#[cfg(test)]
+use super::{address_to_verifying_key, signing::verify_klever_message};
+use super::{compute_node_id, pubkey_to_address, CryptoError};
 
 /// A node signature older than this, or this far in the future, proves nothing.
+#[cfg(test)]
 pub const MAX_AGE_MS: u64 = 10 * 60 * 1000;
 
 /// What the wallet signs (Klever message format).
@@ -97,6 +102,8 @@ impl AnchorWalletLink {
     }
 }
 
+/// Only clients check the proof; here it serves the tests.
+#[cfg(test)]
 impl AnchorWalletProof {
     /// Whether both keys signed this link for `network` and the node did so
     /// recently. This is the reference for clients, which MUST also check that
@@ -128,6 +135,7 @@ impl AnchorWalletProof {
     }
 }
 
+#[cfg(test)]
 fn decode_key(hex_key: &str) -> Result<VerifyingKey, CryptoError> {
     let mut bytes = [0u8; 32];
     hex::decode_to_slice(hex_key, &mut bytes)
@@ -135,6 +143,7 @@ fn decode_key(hex_key: &str) -> Result<VerifyingKey, CryptoError> {
     VerifyingKey::from_bytes(&bytes).map_err(|e| CryptoError::InvalidPublicKey(e.to_string()))
 }
 
+#[cfg(test)]
 fn decode_signature(hex_signature: &str) -> Result<Signature, CryptoError> {
     let mut bytes = [0u8; 64];
     hex::decode_to_slice(hex_signature, &mut bytes).map_err(|_| CryptoError::InvalidSignature)?;

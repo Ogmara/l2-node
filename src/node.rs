@@ -3857,6 +3857,21 @@ impl Node {
                 .clone()
                 .spawn_sweep_task(std::time::Duration::from_secs(300), self.shutdown_rx()),
         );
+        let _ = supervise_handle(
+            "stream_limiter_sweep",
+            app_state
+                .stream_limiter
+                .clone()
+                .spawn_sweep_task(std::time::Duration::from_secs(300), self.shutdown_rx()),
+        );
+        let _ = supervise_handle(
+            "upload_limiter_sweep",
+            app_state
+                .upload_budget
+                .per_ip
+                .clone()
+                .spawn_sweep_task(std::time::Duration::from_secs(300), self.shutdown_rx()),
+        );
 
         // Periodic cleanup task: evict stale rate limit entries and expired PoW challenges.
         // Runs every 5 minutes to prevent unbounded memory growth.

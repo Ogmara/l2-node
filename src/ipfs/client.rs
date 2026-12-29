@@ -142,7 +142,7 @@ impl IpfsClient {
 
         Ok(Self {
             api_url: config.api_url.clone(),
-            max_upload_bytes: config.max_upload_size_mb * 1024 * 1024,
+            max_upload_bytes: config.max_upload_size_mb.saturating_mul(1024 * 1024),
             http,
             available: Arc::new(AtomicBool::new(true)),
             availability_checked_ms: Arc::new(AtomicU64::new(0)),
@@ -351,6 +351,32 @@ impl IpfsClient {
         );
 
         Ok(bytes)
+    }
+
+    /// Like [`get_range`](Self::get_range), but the answer is read by the
+    /// caller, piece by piece, for at most `timeout`. It may be longer or
+    /// shorter than `length` if IPFS misbehaves. `local_only` keeps IPFS from
+    /// fetching missing blocks from its network.
+    pub async fn open_range(
+        &self,
+        cid: &str,
+        offset: u64,
+        length: u64,
+        local_only: bool,
+        timeout: Duration,
+    ) -> Result<reqwest::Response> {
+        validate_cid(cid)?;
+        let url = format!(
+            "{}/api/v0/cat?arg={}&offset={}&length={}&offline={}",
+            self.api_url, cid, offset, length, local_only
+        );
+        self.http
+            .post(&url)
+            .timeout(timeout)
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())
+            .context("opening IPFS range")
     }
 
     /// Get the actual file size of an IPFS object in bytes without

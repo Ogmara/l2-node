@@ -14,6 +14,8 @@ pub mod dashboard;
 mod epoch_arbitration_tests;
 pub mod media_fallback;
 pub mod media_limiter;
+pub mod media_stream;
+pub mod media_upload;
 pub mod member_proofs;
 pub mod state_proofs;
 #[cfg(test)]
@@ -40,7 +42,8 @@ use crate::config::Config;
 
 use self::state::AppState;
 
-/// Largest HTTP request body and WebSocket message. A key vault needs up to about
+/// Largest HTTP request body and WebSocket message; only the media upload has
+/// a limit of its own (`media_upload::body_limit`). A key vault needs up to about
 /// 8 MB, because the WebSocket carries it as JSON.
 pub(crate) const MAX_REQUEST_BYTES: usize = 10 * 1024 * 1024;
 
@@ -82,6 +85,9 @@ pub async fn start_api_server(
 
 /// Build the full Axum router with all route groups.
 fn build_router(config: &Config, app_state: Arc<AppState>) -> Router {
+    let upload_body_limit = media_upload::body_limit(
+        app_state.ipfs.as_ref().map_or(0, |c| c.max_upload_bytes()),
+    );
     // CORS configuration
     let cors = build_cors(&config.api.cors_origins);
 
@@ -285,7 +291,8 @@ fn build_router(config: &Config, app_state: Arc<AppState>) -> Router {
         )
         .route("/api/v1/keys/{key_scope}", get(routes::get_key_envelope))
         .route("/api/v1/keys/{key_scope}/max-epoch", get(routes::get_key_max_epoch))
-        .route("/api/v1/media/upload", post(routes::upload_media))
+        .route("/api/v1/media/upload", post(media_upload::upload_media)
+            .layer(axum::extract::DefaultBodyLimit::max(upload_body_limit)))
         // Device identity management
         .route("/api/v1/devices/register", post(routes::register_device))
         .route(

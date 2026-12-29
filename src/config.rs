@@ -1840,6 +1840,10 @@ impl Default for KleverConfig {
     }
 }
 
+/// Ceiling for `ipfs.max_upload_size_mb`: a file is held in memory until IPFS
+/// has it.
+pub const MAX_UPLOAD_SIZE_MB: u64 = 1024;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IpfsConfig {
     /// IPFS HTTP API URL.
@@ -1849,7 +1853,9 @@ pub struct IpfsConfig {
     /// fetching through `api_url`. Still accepted so existing configs load.
     #[serde(default = "default_ipfs_gateway")]
     pub gateway_url: String,
-    /// Max upload size in MB.
+    /// Largest file users can upload, in MiB (at most [`MAX_UPLOAD_SIZE_MB`],
+    /// 0 = no media: neither uploads nor downloads). Published on `/health`. Up to 0.165.0 the API's
+    /// general 10 MiB request limit applied as well.
     #[serde(default = "default_max_upload")]
     pub max_upload_size_mb: u64,
     /// Auto-generate thumbnails for images/videos.
@@ -3796,6 +3802,14 @@ impl Config {
         // validation runs BEFORE the tracing subscriber is initialized;
         // a tracing warn would be silently dropped.
         //
+        // SOFT clamp: configs with larger values started before 0.166.0.
+        if self.ipfs.max_upload_size_mb > MAX_UPLOAD_SIZE_MB {
+            eprintln!(
+                "[config] ipfs.max_upload_size_mb ({}) is above the maximum; clamping to {}.",
+                self.ipfs.max_upload_size_mb, MAX_UPLOAD_SIZE_MB,
+            );
+            self.ipfs.max_upload_size_mb = MAX_UPLOAD_SIZE_MB;
+        }
         // Per-item cap larger than max upload: items that large can't
         // enter the system in the first place, so the over-spec is
         // harmless. Clamp to keep the displayed config self-consistent.
@@ -4353,6 +4367,9 @@ start_block = 0
 [ipfs]
 api_url = "http://127.0.0.1:5001"
 gateway_url = "http://127.0.0.1:8080"  # currently unused; media is fetched via api_url
+# Largest file users can upload, in MiB (1-1024). Clients read it from /health.
+# Files are held in memory until IPFS has them: running uploads may use 256 MiB
+# or two files of this size, whichever is more. A reverse proxy must allow it too.
 max_upload_size_mb = 50
 auto_thumbnail = true
 # Media handler tuning (v0.39+). All optional with sensible defaults
@@ -5016,6 +5033,14 @@ mod tests {
             c.ipfs.media_cache_item_mb, 10,
             "item_mb should be clamped to max_upload_mb",
         );
+    }
+
+    #[test]
+    fn validate_clamps_huge_upload_limit() {
+        let mut c = baseline_config();
+        c.ipfs.max_upload_size_mb = u64::MAX;
+        c.validate().expect("must NOT stop a node that started before");
+        assert_eq!(c.ipfs.max_upload_size_mb, MAX_UPLOAD_SIZE_MB);
     }
 
     #[test]

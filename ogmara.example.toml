@@ -130,6 +130,9 @@ start_block = 0
 [ipfs]
 api_url = "http://127.0.0.1:5001"
 gateway_url = "http://127.0.0.1:8080"  # currently unused; media is fetched via api_url
+# Largest file users can upload, in MiB (1-1024). Clients read it from /health.
+# Files are held in memory until IPFS has them: running uploads may use 256 MiB
+# or two files of this size, whichever is more. A reverse proxy must allow it too.
 max_upload_size_mb = 50
 auto_thumbnail = true
 # Media handler tuning (v0.39+). All optional with sensible defaults

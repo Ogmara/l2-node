@@ -6,7 +6,7 @@
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use axum::extract::{Extension, Multipart, Path, Query};
+use axum::extract::{Extension, Path, Query};
 use axum::http::{header, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::storage::schema::{cf, decode_users_by_name_key, encode_channel_msg_key, encode_dm_msg_key, message_key_upper_bound, state_keys};
 
 use super::auth::AuthUser;
+use super::media_stream;
 use super::state::{AppState, CachedMedia};
 
 /// Build a 429 response with a PoW challenge for the given wallet address.
@@ -817,6 +818,12 @@ pub struct HealthResponse {
     /// clients should treat its absence as "unknown" → assume available
     /// (preserves prior behavior).
     pub media_uploads: bool,
+    /// Largest file `POST /api/v1/media/upload` accepts, in bytes: the
+    /// operator's `ipfs.max_upload_size_mb` (l2-node 0.166.0). An encrypted
+    /// file counts with its 16-byte tag. Omitted without IPFS. Nodes that omit
+    /// it and accept uploads take requests up to 10 MiB.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_upload_bytes: Option<u64>,
     /// This node's Ogmara `node_id` (anchorer identity). Exposed here so
     /// SDK clients can bind their auth signatures to this specific node
     /// (audit 2026-06-07 host-binding) from a single lightweight fetch.
@@ -924,7 +931,8 @@ pub async fn health(Extension(state): Extension<Arc<AppState>>) -> Json<HealthRe
     // Live media capability: configured AND the Kubo daemon answers.
     // `is_available()` is cached (15s TTL) so polling /health stays cheap.
     let media_uploads = match &state.ipfs {
-        Some(c) => c.is_available().await,
+        // A limit of 0 means the operator takes no files.
+        Some(c) => c.max_upload_bytes() > 0 && c.is_available().await,
         None => false,
     };
     Json(HealthResponse {
@@ -932,6 +940,7 @@ pub async fn health(Extension(state): Extension<Arc<AppState>>) -> Json<HealthRe
         version: env!("CARGO_PKG_VERSION"),
         peers: state.peer_count(),
         media_uploads,
+        max_upload_bytes: state.ipfs.as_ref().map(|c| c.max_upload_bytes()),
         node_id: state.node_id.clone(),
         network: state.klever_network.clone(),
         features: NODE_FEATURES,
@@ -7039,111 +7048,6 @@ pub async fn personal_feed(
 
 // --- Media endpoints ---
 
-/// POST /api/v1/media/upload — upload a file to IPFS (authenticated).
-pub async fn upload_media(
-    Extension(state): Extension<Arc<AppState>>,
-    Extension(auth_user): Extension<AuthUser>,
-    mut multipart: Multipart,
-) -> impl IntoResponse {
-    let ipfs = match &state.ipfs {
-        Some(c) => c,
-        None => return (StatusCode::SERVICE_UNAVAILABLE, "IPFS not configured").into_response(),
-    };
-
-    // Walk the multipart form. The `file` field carries the bytes; an optional
-    // `encrypted` field (`"1"`/`"true"`) marks an opaque E2E-encrypted blob
-    // (P5 / spec 04 §9.4) that bypasses the MIME allowlist. Field order is not
-    // guaranteed, so collect both before deciding.
-    let mut filename: Option<String> = None;
-    let mut content_type = "application/octet-stream".to_string();
-    let mut data: Option<Vec<u8>> = None;
-    let mut encrypted = false;
-
-    loop {
-        let field = match multipart.next_field().await {
-            Ok(Some(f)) => f,
-            Ok(None) => break,
-            Err(e) => {
-                tracing::warn!(error = %e, "multipart parse error");
-                return (StatusCode::BAD_REQUEST, "invalid multipart data").into_response();
-            }
-        };
-
-        match field.name() {
-            Some("encrypted") => {
-                let v = field.text().await.unwrap_or_default();
-                encrypted = matches!(v.trim(), "1" | "true" | "yes");
-            }
-            // Treat the first file-bearing field (or `file`) as the payload.
-            _ if data.is_none() => {
-                filename = field.file_name().map(|s| s.to_string());
-                content_type = field
-                    .content_type()
-                    .unwrap_or("application/octet-stream")
-                    .to_string();
-                match field.bytes().await {
-                    Ok(b) => data = Some(b.to_vec()),
-                    Err(e) => {
-                        tracing::warn!(error = %e, "failed to read upload body");
-                        return (StatusCode::BAD_REQUEST, "failed to read file data")
-                            .into_response();
-                    }
-                }
-            }
-            // Ignore any further fields once we have the file bytes.
-            _ => {}
-        }
-    }
-
-    let data = match data {
-        Some(d) => d,
-        None => return (StatusCode::BAD_REQUEST, "no file in request").into_response(),
-    };
-
-    let upload = if encrypted {
-        ipfs.upload_encrypted(data, filename).await
-    } else {
-        ipfs.upload(data, filename, &content_type).await
-    };
-
-    match upload {
-        Ok(result) => {
-            tracing::info!(cid = %result.cid, user = %auth_user.address, size = result.size, "Media uploaded");
-            Json(serde_json::json!({
-                "cid": result.cid,
-                "size": result.size,
-                "mime_type": result.mime_type,
-            }))
-            .into_response()
-        }
-        Err(e) => {
-            tracing::error!(user = %auth_user.address, error = %e, "IPFS upload failed");
-            // Distinguish "storage backend offline" (Kubo not running /
-            // unreachable — the node is configured for media but the
-            // daemon is down, e.g. a text-only deployment) from a genuine
-            // upload error. The former gets a 503 + actionable message so
-            // the client tells the user to switch nodes rather than
-            // surfacing a confusing generic 500.
-            //
-            // Uses the CACHED `is_available()` (≤15s stale), not a fresh
-            // probe: `upload_media` has no per-IP limiter (only the global
-            // governor), so a fresh probe on every failed upload would let
-            // an authenticated client amplify uncapped 5s outbound probes
-            // against a slow/blackholed Kubo. A 15s-stale liveness signal
-            // is more than adequate to pick an error message. (Security
-            // audit, v0.48.7.)
-            if !ipfs.is_available().await {
-                return (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "media uploads unavailable on this node (storage backend offline) — switch to a node with media support",
-                )
-                    .into_response();
-            }
-            (StatusCode::INTERNAL_SERVER_ERROR, "upload failed").into_response()
-        }
-    }
-}
-
 /// Bound on the last-resort online IPFS fetch in [`get_media`]. When the blob
 /// isn't local and the HTTP peer-fallback can't satisfy it, we ask the local
 /// Kubo to fetch+pin the CID from the IPFS network (DHT + bitswap). For content
@@ -7168,8 +7072,8 @@ const MEDIA_IPFS_FETCH_TIMEOUT_SECS: u64 = 8;
 ///      tuples.** Cache hits skip both the IPFS fetch AND the
 ///      content-type re-sniff. Coalesced fills via `try_get_with`
 ///      prevent thundering-herd on cold cache.
-///   4. **Range requests on uncached large files** use
-///      `IpfsClient::get_range`; only the requested bytes leave IPFS.
+///   4. **Large files are passed on from IPFS as they arrive**
+///      (`media_stream`), whole or as a range, and never held in memory.
 ///   5. **`Content-Disposition` policy: `inline` for an explicit
 ///      allowlist of media MIME prefixes; everything else is
 ///      `attachment`.** Inverts the pre-audit blacklist that would
@@ -7331,26 +7235,18 @@ pub async fn get_media(
                     // response directly instead of round-tripping
                     // back through Kubo for size: we already have
                     // the bytes in hand.
-                    let content_type = detect_content_type(&bytes).to_string();
-                    let cached = CachedMedia {
-                        bytes,
-                        content_type,
-                        last_modified: std::time::SystemTime::now(),
-                    };
-                    // Insert into the LRU for subsequent requests
-                    // (small files only — large files stream from
-                    // the now-pinned local copy on the next request).
-                    if (cached.bytes.len() as u64) <= state.media_cache_item_bytes as u64 {
+                    if bytes.len() as u64 > state.media_cache_item_bytes as u64 {
+                        bytes.len() as u64 // streamed from the local copy below
+                    } else {
+                        let content_type = detect_content_type(&bytes).to_string();
+                        let cached = CachedMedia {
+                            bytes,
+                            content_type,
+                            last_modified: std::time::SystemTime::now(),
+                        };
                         state.media_cache.insert(cid.clone(), cached.clone()).await;
+                        return serve_from_cached(is_head, cached, etag, cache_control, &cid, &headers);
                     }
-                    return serve_from_cached(
-                        is_head,
-                        cached,
-                        etag,
-                        cache_control,
-                        &cid,
-                        &headers,
-                    );
                 }
                 None => {
                     // Last resort: ask our own Kubo to fetch the CID from the
@@ -7408,68 +7304,34 @@ pub async fn get_media(
         }
     };
 
-    // Stream-range path: large file + Range. No full buffer. The
-    // streamed path has no stored `last_modified` (we don't store
-    // anything for uncached blobs), so `If-Range` is matched by
-    // ETag only — an `If-Range: <date>` against the streamed path
-    // never matches and the Range is dropped, which then falls
-    // through to the full-fetch cacheable path below (or the file
-    // is too large to cache and we serve a 200 of the whole thing).
-    let range_value = determine_range(&headers, &etag, None);
-    if let Some(ref range_str) = range_value {
-        if total > state.media_cache_item_bytes as u64 {
-            return serve_range_streamed(
-                is_head, ipfs, &cid, range_str, total, etag, cache_control,
-            )
-            .await;
-        }
+    // Large files are never held in memory. They have no stored
+    // `last_modified`, so `If-Range` is matched by ETag only: with a date
+    // the range is dropped and the whole file is sent.
+    if total > state.media_cache_item_bytes as u64 {
+        let range = determine_range(&headers, &etag, None);
+        return media_stream::serve(&state.stream_limiter, ipfs, client_ip, media_stream::Request {
+            cid: &cid, is_head, range: range.as_deref(), total, etag, cache_control,
+        })
+        .await;
     }
 
-    // Cacheable path (small file, any request) OR large file + no
-    // Range. For cacheable files we use `try_get_with` so concurrent
-    // requests for the same cold CID coalesce into a single IPFS
-    // fetch (audit note N-4 security). For large files we go direct
-    // — caching them would evict 16× more useful small items.
-    let cached: CachedMedia = if total <= state.media_cache_item_bytes as u64 {
-        // Closure captures `ipfs` and `cid` by reference. The future
-        // is constructed each time but only the FIRST waiter's
-        // future runs; subsequent waiters skip the IPFS round-trip.
-        let cid_for_fetch = cid.clone();
-        let init = async {
-            let bytes = ipfs.get(&cid_for_fetch).await?;
-            let content_type = detect_content_type(&bytes).to_string();
-            Ok::<_, anyhow::Error>(CachedMedia {
-                bytes,
-                content_type,
-                last_modified: std::time::SystemTime::now(),
-            })
-        };
-        match state
-            .media_cache
-            .try_get_with(cid.clone(), init)
-            .await
-        {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::warn!(cid = %cid, error = %*e, "IPFS retrieval failed");
-                return (StatusCode::NOT_FOUND, "media not found").into_response();
-            }
-        }
-    } else {
-        // Too large to cache. Direct fetch — no coalesce, no insert.
-        match ipfs.get(&cid).await {
-            Ok(bytes) => {
-                let content_type = detect_content_type(&bytes).to_string();
-                CachedMedia {
-                    bytes,
-                    content_type,
-                    last_modified: std::time::SystemTime::now(),
-                }
-            }
-            Err(e) => {
-                tracing::warn!(cid = %cid, error = %e, "IPFS retrieval failed");
-                return (StatusCode::NOT_FOUND, "media not found").into_response();
-            }
+    // Small file: `try_get_with` lets concurrent requests for the same cold
+    // CID share a single IPFS fetch (audit note N-4 security).
+    let cid_for_fetch = cid.clone();
+    let init = async {
+        let bytes = ipfs.get(&cid_for_fetch).await?;
+        let content_type = detect_content_type(&bytes).to_string();
+        Ok::<_, anyhow::Error>(CachedMedia {
+            bytes,
+            content_type,
+            last_modified: std::time::SystemTime::now(),
+        })
+    };
+    let cached = match state.media_cache.try_get_with(cid.clone(), init).await {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(cid = %cid, error = %*e, "IPFS retrieval failed");
+            return (StatusCode::NOT_FOUND, "media not found").into_response();
         }
     };
 
@@ -7505,7 +7367,7 @@ pub async fn get_media(
 /// Any future detector addition (e.g. `image/heic`) requires an
 /// explicit code change here, with the security review that comes
 /// with it.
-fn media_content_disposition(content_type: &str, cid: &str) -> String {
+pub(super) fn media_content_disposition(content_type: &str, cid: &str) -> String {
     // Keep this list in lockstep with `detect_content_type`. Sniffable
     // types that ARE safe to render inline live here; everything else
     // is forced to `attachment`.
@@ -7541,7 +7403,7 @@ fn media_content_disposition(content_type: &str, cid: &str) -> String {
 /// to configurable trusted_proxies + RFC 7239 Forwarded support +
 /// rightmost-untrusted-walk for chain resolution. See
 /// `crate::trusted_proxies` for the security rationale.
-fn resolve_client_ip(
+pub(super) fn resolve_client_ip(
     peer: std::net::SocketAddr,
     headers: &axum::http::HeaderMap,
     trusted_proxies: &crate::trusted_proxies::TrustedProxies,
@@ -7563,7 +7425,7 @@ fn build_304(etag: String, cache_control: &'static str) -> axum::response::Respo
 }
 
 /// 416 Range Not Satisfiable response.
-fn build_416(total: u64) -> axum::response::Response {
+pub(super) fn build_416(total: u64) -> axum::response::Response {
     (
         StatusCode::RANGE_NOT_SATISFIABLE,
         [
@@ -7733,87 +7595,6 @@ fn determine_range(
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok())
         .map(|v| v.to_string())
-}
-
-/// Stream-range path: large uncached file + Range request. Fetches
-/// only the requested bytes from IPFS + a 16-byte prefix for
-/// content-type sniffing. Never buffers the full blob.
-async fn serve_range_streamed(
-    is_head: bool,
-    ipfs: &crate::ipfs::client::IpfsClient,
-    cid: &str,
-    range_str: &str,
-    total: u64,
-    etag: String,
-    cache_control: &'static str,
-) -> axum::response::Response {
-    let (start, end) = match parse_byte_range(range_str, total) {
-        Some(r) => r,
-        None => return build_416(total),
-    };
-    let length = end - start + 1;
-
-    // Fetch just the requested range from IPFS.
-    let slice = match ipfs.get_range(cid, start, length).await {
-        Ok(b) => b,
-        Err(e) => {
-            tracing::warn!(cid = %cid, error = %e, "IPFS range fetch failed");
-            return (StatusCode::BAD_GATEWAY, "range fetch failed").into_response();
-        }
-    };
-
-    // Defense against a malicious / misbehaving Kubo that reports an
-    // inflated size but truncates the actual response. Without this
-    // check we'd emit `Content-Range: bytes start-end/total` where
-    // `end - start + 1` doesn't equal the body length we're sending.
-    // Audit critical C-1 (security).
-    if slice.len() as u64 != length {
-        tracing::warn!(
-            cid = %cid,
-            expected = length,
-            actual = slice.len(),
-            "IPFS range returned wrong length"
-        );
-        return (StatusCode::BAD_GATEWAY, "range length mismatch").into_response();
-    }
-
-    // For content-type sniffing we need bytes from the start of the
-    // file, not the requested range. If we're already serving the
-    // start, reuse those bytes; otherwise do a 16-byte prefix fetch.
-    // Surface a sniff-fetch failure as 502 rather than silently
-    // flipping the disposition to `attachment` (audit warning W-2).
-    let content_type = if start == 0 {
-        detect_content_type(&slice)
-    } else {
-        match ipfs.get_range(cid, 0, 16).await {
-            Ok(head) => detect_content_type(&head),
-            Err(e) => {
-                tracing::warn!(cid = %cid, error = %e, "sniff prefix fetch failed");
-                return (StatusCode::BAD_GATEWAY, "sniff fetch failed").into_response();
-            }
-        }
-    };
-    let disposition = media_content_disposition(&content_type, cid);
-    let content_length = slice.len() as u64;
-    let headers = [
-        (header::CONTENT_TYPE, content_type),
-        (header::ACCEPT_RANGES, "bytes".to_string()),
-        // No `Vary: Range` — it defeats immutable caching (see the 200 path).
-        (header::ETAG, etag),
-        (header::CACHE_CONTROL, cache_control.to_string()),
-        (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
-        (header::CONTENT_DISPOSITION, disposition),
-        (
-            header::CONTENT_RANGE,
-            format!("bytes {}-{}/{}", start, end, total),
-        ),
-        (header::CONTENT_LENGTH, content_length.to_string()),
-    ];
-    if is_head {
-        (StatusCode::PARTIAL_CONTENT, headers).into_response()
-    } else {
-        (StatusCode::PARTIAL_CONTENT, headers, slice).into_response()
-    }
 }
 
 // --- Device Registration Endpoints ---
@@ -8975,7 +8756,7 @@ fn days_to_ymd(days: i64) -> (i64, i64, i64) {
 }
 
 /// Basic content type detection from file magic bytes.
-fn detect_content_type(data: &[u8]) -> String {
+pub(super) fn detect_content_type(data: &[u8]) -> String {
     // Images
     if data.starts_with(b"\x89PNG") {
         "image/png".to_string()
@@ -9059,7 +8840,7 @@ fn detect_content_type(data: &[u8]) -> String {
 /// Returns `Some((start, end))` only when the range is fully inside
 /// the resource: `start <= end < total`. Out-of-range, zero-size, or
 /// inverted ranges return `None` — caller can choose 416 vs 200.
-fn parse_byte_range(value: &str, total: u64) -> Option<(u64, u64)> {
+pub(super) fn parse_byte_range(value: &str, total: u64) -> Option<(u64, u64)> {
     let s = value.trim().strip_prefix("bytes=")?;
     if s.contains(',') {
         // Multi-range — we don't emit multipart/byteranges responses;

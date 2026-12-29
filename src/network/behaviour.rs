@@ -3,6 +3,9 @@
 //! Combines GossipSub, Kademlia, mDNS, Identify, and Request-Response
 //! into a single behaviour for the swarm.
 
+// The derive below writes code for events that some behaviours can never emit.
+#![allow(unreachable_code)]
+
 use std::time::Duration;
 
 use anyhow::{Context, Result};

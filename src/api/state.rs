@@ -10,6 +10,7 @@ use moka::future::Cache;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use super::media_limiter::PerIpSemaphore;
+use super::media_upload::UploadBudget;
 
 use crate::ipfs::client::IpfsClient;
 use crate::trusted_proxies::TrustedProxies;
@@ -408,6 +409,10 @@ pub struct AppState {
     /// global exhaustion → FIFO queue. Closes the single-IP DoS
     /// surface that the v0.39 audit flagged on the global-only design.
     pub media_limiter: Arc<PerIpSemaphore>,
+    /// Downloads of large files at a time per network (`media_stream`).
+    pub stream_limiter: Arc<PerIpSemaphore>,
+    /// Memory and per-network limits of running media uploads.
+    pub upload_budget: Arc<UploadBudget>,
     /// Per-item cache cap (bytes). Items above this size are NOT
     /// inserted into `media_cache`; they're streamed from IPFS each
     /// time. Read by `get_media` to decide between full-fetch and
@@ -805,6 +810,15 @@ impl AppState {
             media_tuning.per_ip_permits,
             media_tuning.max_tracked_ips,
         );
+        let stream_limiter = super::media_stream::limiter(
+            media_tuning.per_ip_permits,
+            media_tuning.max_tracked_ips,
+        );
+        let upload_budget = Arc::new(UploadBudget::new(
+            ipfs.as_ref().map_or(0, |c| c.max_upload_bytes()),
+            media_tuning.per_ip_permits,
+            media_tuning.max_tracked_ips,
+        ));
         // Pool one HTTP client for all admin-side Klever view calls.
         // Falls back to `Client::new()` if the configured client fails
         // to build (extremely unlikely — only known cause is missing
@@ -882,6 +896,8 @@ impl AppState {
             snapshot_cache,
             media_cache,
             media_limiter,
+            stream_limiter,
+            upload_budget,
             media_cache_item_bytes: media_tuning.cache_item_bytes,
             trusted_proxies,
             anchor_divergence_counter,

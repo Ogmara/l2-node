@@ -5,6 +5,47 @@ All notable changes to the Ogmara L2 node will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.166.0] - 2026-12-29
+
+### Fixed
+
+- **`ipfs.max_upload_size_mb` decides how large uploaded files may be.** A fixed limit of 10 MiB for all requests applied
+  as well, so larger values had no effect. All other requests keep the 10 MiB.
+- Files over the limit are answered with 413 and the limit. It was 400 or 500 before.
+
+### Added
+
+- **`GET /api/v1/health` has `max_upload_bytes`**, the largest file the node takes, so apps can tell the user before the
+  upload.
+
+### Security
+
+- Uploads are held in memory until IPFS has them, so they now have common limits:
+  - Running uploads use at most 256 MiB, or two files of the largest size if that is more. Beyond that, the
+    answer is 503.
+  - One network (/24 or /64) has at most `media_per_ip_permits` uploads at a time (default 4), fewer if the limit is above
+    50 MB, so that others can upload too. Beyond that, the answer is 429.
+  - An upload that sends nothing for 30 seconds or takes more than 15 minutes is ended with 408.
+  - A request with more than 2 MiB or very many small pieces outside the file, or with an overlong boundary, is
+    refused. The form reader searched the data again for every piece, so a client could keep a CPU core busy with little traffic.
+- **Large downloads no longer fill the memory.** Files over `media_cache_item_mb` were held in memory for each request until
+  the client had taken them, so slow clients could use it up. Now they are passed on from IPFS as they arrive. One
+  network has at most 4 × `media_per_ip_permits` of these downloads at a time (default 16), then the answer is 429. A
+  download without progress ends after 2 minutes; players ask for the rest when they need it.
+
+### Changed
+
+- `max_upload_size_mb` is at most 1024. Larger values are lowered at the start, with a message. With 0 the node
+  handles no media, and `/health` reports `media_uploads: false`.
+- The build has no warnings any more.
+
+### Notes for operators
+
+- **The default of 50 MB now takes effect.** Set a lower value if you want to keep smaller files. A web server in front of
+  the node has to allow the size too: nginx refuses more than 1 MB unless `client_max_body_size` is set, Apache 2.4
+  allows 1 GB.
+- Nodes with a lower limit can't fetch larger files from other nodes, so their users don't see these.
+
 ## [0.165.0] - 2026-12-29
 
 ### Security
