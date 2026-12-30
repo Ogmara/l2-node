@@ -418,7 +418,7 @@ impl NotificationEngine {
                 }
             }
             MessageType::SettingsSync => {
-                // Nudge the wallet's OTHER connected sessions to re-pull
+                // Nudge the wallet's connected sessions to re-pull
                 // `GET /api/v1/settings` and re-apply their synced objects
                 // (`channelOrg`, `hiddenDms`, `topicGroups`). Runs on BOTH the
                 // home node's API-post path AND the `topic_profile` gossip

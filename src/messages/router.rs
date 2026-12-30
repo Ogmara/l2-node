@@ -623,6 +623,10 @@ pub const REACTION_TARGET_UNKNOWN_PREFIX: &str = "reaction_target_unknown: ";
 /// l2-node 0.163.0). Older honest nodes accept and pass on such messages.
 pub const MESSAGE_TOO_LARGE_PREFIX: &str = "message_too_large: ";
 
+/// Rejection-reason prefix of a client's message whose payload is not a map with
+/// field names (Step 4b1b, l2-node 0.167.0). Local ingress only.
+pub const PAYLOAD_NOT_A_MAP_PREFIX: &str = "payload_not_a_map: ";
+
 /// `true` for every sync-path refusal that is NEUTRAL for a requester's
 /// session evidence (neither progress nor taint): a ban / mute refusal
 /// (`is_moderation_refusal`), a reaction to an unknown target or a message above
@@ -1068,14 +1072,19 @@ pub fn parse_key_envelope_retry_after(reason: &str) -> Option<u64> {
     reason.strip_prefix(KEY_ENVELOPE_RATE_LIMITED_PREFIX)?.parse().ok()
 }
 
-/// What happened to the wrap of an accepted channel-scope
-/// `ChannelKeyEnvelope` (POST `key_status`, l2-node 0.143.0).
+/// What happened to the wrap of an accepted `ChannelKeyEnvelope` (POST
+/// `key_status`): channel scope since l2-node 0.143.0, direct messages since
+/// 0.167.0 and only for messages from clients.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyStatus {
     /// The wrap was stored for its `(target, device, epoch)`.
     Stored,
     /// A wrap of the same winning key already existed for that slot (kept).
     AlreadyPresent,
+    /// Direct messages: the slot holds another wrap, which stays. Unlike
+    /// `AlreadyPresent` the envelope is stored and relayed as before, because
+    /// another node may still lack a wrap for the slot.
+    DmSlotTaken,
 }
 
 impl KeyStatus {
@@ -1083,7 +1092,7 @@ impl KeyStatus {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Stored => "stored",
-            Self::AlreadyPresent => "already_present",
+            Self::AlreadyPresent | Self::DmSlotTaken => "already_present",
         }
     }
 }
@@ -1437,6 +1446,18 @@ impl MessageRouter {
         // message is still accepted later, because nothing is remembered here.
         if let Err(e) = validation::validate_size(envelope.msg_type, envelope.payload.len(), raw_bytes.len()) {
             return RouteResult::Rejected(format!("{MESSAGE_TOO_LARGE_PREFIX}{e}"));
+        }
+
+        // Step 4b1b (l2-node 0.167.0, protocol §4.3): a payload written by position
+        // decodes here, but clients read fields by name and show it empty, so its
+        // sender must hear about it. Only where a client hands the message in:
+        // refusing it between nodes could hide a kick or a revocation from this
+        // node, and `NodeAnnouncement` is positional.
+        if ingress == Ingress::Local && !validation::is_named_payload(&envelope.payload) {
+            return RouteResult::Rejected(format!(
+                "{PAYLOAD_NOT_A_MAP_PREFIX}encode the payload as a MessagePack map with field names \
+                 (Rust: rmp_serde::to_vec_named)"
+            ));
         }
 
         // Step 4b2 (l2-node 0.156.0, protocol §8.1.6): hybrid key-wrap shape
@@ -1818,6 +1839,13 @@ impl MessageRouter {
             }
         };
 
+        // Tell a client whether its wrap for a direct message took the slot. If
+        // not, a device that replaced its keys cannot open the one that is there,
+        // and the client has to use a new epoch.
+        if envelope.msg_type == MessageType::ChannelKeyEnvelope && key_status.is_none() && ingress == Ingress::Local {
+            key_status = self.dm_key_status(&envelope, &resolved_author);
+        }
+
         // Step 8c (l2-node 0.151.0, G5): a GDPR DeletionRequest for this very
         // message may have arrived earlier, through a sync path, while the
         // message itself was withheld (D4). Its requester was recorded with
@@ -1873,6 +1901,19 @@ impl MessageRouter {
             key_status,
             erased_on_arrival,
         }
+    }
+
+    /// Whose wrap the slot of a direct message key holds now: this envelope's or
+    /// an earlier one's. `None` if there is none (the scope is full) or on error.
+    fn dm_key_status(&self, envelope: &Envelope, author: &str) -> Option<KeyStatus> {
+        let p: ChannelKeyEnvelopePayload = rmp_serde::from_slice(&envelope.payload).ok()?;
+        let row = self
+            .storage
+            .get_channel_key_envelope(&p.key_scope, &p.target, author, &p.device_id, p.epoch)
+            .ok()??;
+        let row: serde_json::Value = serde_json::from_slice(&row).ok()?;
+        let ours = row.get("msg_id").and_then(|id| id.as_str()) == Some(hex::encode(envelope.msg_id).as_str());
+        Some(if ours { KeyStatus::Stored } else { KeyStatus::DmSlotTaken })
     }
 
     /// Step 7h body (l2-node 0.143.0) — see `storage::key_commits` for the
@@ -8938,7 +8979,8 @@ mod channel_delete_before_create_tests {
         };
         let raw = rmp_serde::to_vec_named(&envelope).unwrap();
 
-        let result = r.process_message(&raw);
+        // From another node: a client's positional payload is refused (Step 4b1b).
+        let result = r.process_gossip_message(&raw);
         assert!(matches!(result, RouteResult::Accepted { .. }), "got {:?}", result);
 
         let key = schema::encode_channel_meta_key(
@@ -11190,6 +11232,45 @@ mod edit_delete_type_correspondence_tests {
         let value: serde_json::Value = serde_json::to_value(rmp_serde::from_slice::<Envelope>(&clean).unwrap()).unwrap();
         let clean = rmp_serde::to_vec(&value).unwrap();
         assert!(matches!(r.process_message(&clean), RouteResult::Accepted { .. }));
+    }
+
+    /// Clients would show such a message empty (l2-node 0.167.0). Between nodes it
+    /// is still accepted: older messages and nodes use this form.
+    #[test]
+    fn a_positional_payload_is_refused_from_clients_only() {
+        let (r, _dir) = router();
+        let sk = crypto::generate_keypair();
+        let author = crypto::pubkey_to_address(&sk.verifying_key()).unwrap();
+        let named = news_post_payload();
+        let post: NewsPostPayload = rmp_serde::from_slice(&named).unwrap();
+        let positional = rmp_serde::to_vec(&post).unwrap();
+        let ts = now_ms();
+
+        let raw = signed(&sk, &author, MessageType::NewsPost, ts, positional);
+        let res = r.process_message(&raw);
+        assert!(matches!(&res, RouteResult::Rejected(m) if m.starts_with(PAYLOAD_NOT_A_MAP_PREFIX)), "{res:?}");
+        let id = rmp_serde::from_slice::<Envelope>(&raw).unwrap().msg_id;
+        assert!(!r.storage.message_exists(&id).unwrap(), "nothing is stored");
+        // The refusal is not remembered: the same message is accepted from a node.
+        let res = r.process_gossip_message(&raw);
+        assert!(matches!(res, RouteResult::Accepted { .. }), "{res:?}");
+
+        let (fresh, _fresh_dir) = router();
+        let res = fresh.process_synced_message(&raw);
+        assert!(matches!(res, RouteResult::Accepted { .. }), "{res:?}");
+
+        // The envelope around the payload may have either form.
+        let env: Envelope =
+            rmp_serde::from_slice(&signed(&sk, &author, MessageType::NewsPost, ts + 1, named)).unwrap();
+        let res = r.process_message(&rmp_serde::to_vec(&env).unwrap());
+        assert!(matches!(res, RouteResult::Accepted { .. }), "{res:?}");
+
+        // A wrong signature is reported first.
+        let (fresh, _fresh_dir) = router();
+        let mut forged: Envelope = rmp_serde::from_slice(&raw).unwrap();
+        forged.signature[0] ^= 1;
+        let res = fresh.process_message(&rmp_serde::to_vec_named(&forged).unwrap());
+        assert!(matches!(res, RouteResult::Invalid(_)), "{res:?}");
     }
 
     /// Not `Invalid`: older nodes accept and pass on such an envelope.
@@ -14857,10 +14938,16 @@ mod synced_delegation_future_ts_tests {
                 rmp_serde::to_vec_named(&p).unwrap()
             }),
         ];
-        for copy in &copies {
+        for (i, copy) in copies.iter().enumerate() {
             assert_ne!(id_of(copy), id_of(&raw));
-            for res in [r.process_message(copy), r.process_gossip_message(copy), r.process_synced_message(copy)] {
+            for res in [r.process_gossip_message(copy), r.process_synced_message(copy)] {
                 assert!(matches!(res, RouteResult::Duplicate), "{res:?}");
+            }
+            // The first copy is positional, which a client may not send (Step 4b1b).
+            match r.process_message(copy) {
+                RouteResult::Rejected(m) if i == 0 => assert!(m.starts_with(PAYLOAD_NOT_A_MAP_PREFIX), "{m}"),
+                RouteResult::Duplicate if i > 0 => {}
+                res => panic!("copy {i}: {res:?}"),
             }
             assert!(r.storage.get_message(&id_of(copy)).unwrap().is_none(), "not stored");
         }

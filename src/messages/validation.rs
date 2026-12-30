@@ -162,6 +162,12 @@ pub fn validate_size(msg_type: MessageType, payload_len: usize, raw_len: usize) 
     Ok(())
 }
 
+/// `true` if the payload is a MessagePack map, so its fields have names (spec 01
+/// §4.3). Looks only at the first byte: fixmap, map16 or map32.
+pub fn is_named_payload(payload: &[u8]) -> bool {
+    matches!(payload.first(), Some(0x80..=0x8f | 0xde | 0xdf))
+}
+
 /// `true` for an encoded envelope above the limits of [`validate_size`].
 pub fn is_oversized(raw: &[u8]) -> bool {
     // Anything this small is within every limit.
@@ -3046,6 +3052,21 @@ mod message_button_tests {
             assert_eq!(max_payload_bytes(msg_type), expected, "{msg_type:?}");
         }
         assert_eq!(MAX_ENVELOPE_OVERHEAD, 4_096);
+    }
+
+    #[test]
+    fn named_payloads_are_recognised_by_their_first_byte() {
+        use std::collections::BTreeMap;
+        // fixmap, map16, map32
+        for n in [0u32, 1, 15, 16, 70_000] {
+            let map: BTreeMap<u32, u8> = (0..n).map(|i| (i, 0)).collect();
+            assert!(is_named_payload(&rmp_serde::to_vec(&map).unwrap()), "{n} fields");
+        }
+        for n in [0usize, 1, 15, 16, 70_000] {
+            assert!(!is_named_payload(&rmp_serde::to_vec(&vec![0u8; n]).unwrap()), "{n} entries");
+        }
+        assert!(!is_named_payload(&[]));
+        assert!(!is_named_payload(&rmp_serde::to_vec(&"text").unwrap()));
     }
 
     #[test]

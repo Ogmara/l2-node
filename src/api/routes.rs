@@ -9540,12 +9540,18 @@ pub struct KeyMaxEpochParams {
 }
 
 /// GET /api/v1/keys/:key_scope/max-epoch (l2-node 0.157.0, feature
-/// `key_max_epoch_v1`) — the highest epoch of `author`'s key wrapped to ANY of
-/// the CALLER's devices in this scope, including revoked or no longer listed
-/// devices (`max_epoch: null` = none). A client picks a fresh DM epoch above it,
-/// so it never mints at an epoch one of its own devices already used, even one
-/// the device directory no longer shows (protocol §8.2.3). Authenticated; only
-/// rows targeting the caller are read, and only their keys (no wrapped blobs).
+/// `key_max_epoch_v1`) — the highest epoch of `author`'s key in this scope
+/// (`max_epoch: null` = none). A client picks a fresh DM epoch above it
+/// (protocol §8.2.3). Authenticated; reads no wrapped blobs.
+///
+/// For the caller's own key every wrap counts, whoever it is for (l2-node
+/// 0.167.0). A client delivers a new key to the other side first; if that breaks
+/// off before an own device has it, the epoch is used all the same. Another key
+/// at that epoch would never reach those who hold the first one, and they could
+/// read none of its messages. Only the caller can sign such wraps.
+///
+/// For another author only the wraps to the caller's devices count, including
+/// revoked or no longer listed devices.
 pub async fn get_key_max_epoch(
     Extension(state): Extension<Arc<AppState>>,
     Extension(auth_user): Extension<AuthUser>,
@@ -9563,12 +9569,13 @@ pub async fn get_key_max_epoch(
     if author.len() > 128 {
         return (StatusCode::BAD_REQUEST, "invalid author").into_response();
     }
-    match state.storage.max_channel_key_epoch_for(
-        &key_scope,
-        target,
-        author,
-        crate::messages::router::MAX_CHANNEL_KEY_ENVELOPES_PER_SCOPE + 1,
-    ) {
+    let limit = crate::messages::router::MAX_CHANNEL_KEY_ENVELOPES_PER_SCOPE + 1;
+    let found = if author == target {
+        state.storage.max_channel_key_epoch_by(&key_scope, author, limit)
+    } else {
+        state.storage.max_channel_key_epoch_for(&key_scope, target, author, limit)
+    };
+    match found {
         Ok(max_epoch) => Json(serde_json::json!({
             "key_scope": key_scope_hex,
             "author": author,

@@ -5,6 +5,29 @@ All notable changes to the Ogmara L2 node will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.167.0] - 2026-12-30
+
+### Changed
+
+- **A client's message whose payload has no field names is refused** with 400 and `payload_not_a_map: …`. The node
+  accepted such messages without a word, and the apps then showed them empty. This happened with version 0.20.0 and
+  older of the Rust SDK; update it, or encode payloads with `rmp_serde::to_vec_named`. Nodes still accept such messages
+  from each other, so older messages stay available.
+
+### Added
+
+- The answer to a new key for direct messages contains `key_status`: `stored`, or `already_present` if the device already
+  has another one for that number. A sender can now tell that a device which replaced its keys needs a new one. The Rust
+  SDK 0.23.0 already waits for this answer; without it, such a device could not read direct messages from the SDK.
+
+### Fixed
+
+- **Direct messages the other side could not decrypt** after the connection broke while an app was sending a new key. If
+  only the recipient had the key by then, the app chose the same key number again for a different key. The node keeps the
+  first one, so the recipient could read nothing sent with the second. `GET /api/v1/keys/{scope}/max-epoch` now counts
+  every key the caller has sent in the conversation, not only those to the caller's own devices. The apps ask it already
+  and need no update. A conversation that is already affected recovers when the sender's key changes the next time.
+
 ## [0.166.1] - 2026-12-29
 
 ### Fixed

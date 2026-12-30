@@ -419,7 +419,8 @@ fn dm_scope_ignores_commitment_fields() {
     };
     let raw = sign_env(&a, MessageType::ChannelKeyEnvelope, rmp_serde::to_vec_named(&p).unwrap(), now());
     match r.process_message(&raw) {
-        RouteResult::Accepted { key_status, .. } => assert_eq!(key_status, None),
+        // Since 0.167.0 a client learns that its wrap took the slot.
+        RouteResult::Accepted { key_status, .. } => assert_eq!(key_status.map(|k| k.as_str()), Some("stored")),
         o => panic!("{o:?}"),
     }
     let rec = r.storage().get_channel_key_envelope(&p.key_scope, &b.addr, &a.addr, &p.device_id, 1).unwrap().unwrap();
@@ -1023,7 +1024,7 @@ async fn get_keys_proof_serves_signed_envelope_and_device_claim() {
 }
 
 #[tokio::test]
-async fn key_max_epoch_reads_only_the_callers_rows_across_all_devices() {
+async fn key_max_epoch_counts_every_own_wrap_and_foreign_ones_to_the_caller() {
     let (r, _d) = router();
     let (a, b) = (wallet(1), wallet(2));
     let scope = [0x5a; 32];
@@ -1032,9 +1033,9 @@ async fn key_max_epoch_reads_only_the_callers_rows_across_all_devices() {
     // a's own key on two of a's devices (d2 e.g. revoked / unlisted).
     st.put_channel_key_envelope_fww(&scope, &a.addr, &a.addr, &d1, 4, b"x", 64).unwrap();
     st.put_channel_key_envelope_fww(&scope, &a.addr, &a.addr, &d2, 9, b"x", 64).unwrap();
-    // a's key wrapped to b, and b's own key: never visible to a's own query.
-    st.put_channel_key_envelope_fww(&scope, &b.addr, &a.addr, &d1, 30, b"x", 64).unwrap();
+    // b's key as wrapped to a, and to b itself: never part of a's own query.
     st.put_channel_key_envelope_fww(&scope, &a.addr, &b.addr, &d1, 12, b"x", 64).unwrap();
+    st.put_channel_key_envelope_fww(&scope, &b.addr, &b.addr, &d1, 40, b"x", 64).unwrap();
     let state = state_for(r);
     let ask = |who: &Key, author: Option<&str>, scope_hex: String| {
         let state = state.clone();
@@ -1060,12 +1061,57 @@ async fn key_max_epoch_reads_only_the_callers_rows_across_all_devices() {
     let (_, body) = ask(&a, Some(&b.addr), hex::encode(scope)).await;
     let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(v["max_epoch"], 12);
-    // b asking for its own key sees nothing (no row targets b with author b).
-    let (_, body) = ask(&b, None, hex::encode(scope)).await;
+    // A delivery of a's key that broke off after b's device got it (l2-node
+    // 0.167.0): the epoch is used, although none of a's devices has it.
+    state.storage.put_channel_key_envelope_fww(&scope, &b.addr, &a.addr, &d1, 30, b"x", 64).unwrap();
+    let (_, body) = ask(&a, None, hex::encode(scope)).await;
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["max_epoch"], 30, "wraps to the other side count");
+    // Other conversations do not count.
+    let (_, body) = ask(&b, None, hex::encode([0x5b; 32])).await;
     let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert!(v["max_epoch"].is_null());
     let (code, _) = ask(&a, None, "zz".into()).await;
     assert_eq!(code, StatusCode::BAD_REQUEST);
+}
+
+/// A sender learns that a device already has another wrap for the epoch
+/// (l2-node 0.167.0). It is relayed as before: another node may lack one.
+#[tokio::test]
+async fn direct_message_wraps_report_whether_they_took_the_slot() {
+    let (r, _d) = router();
+    let (a, b) = (wallet(1), wallet(2));
+    let ts = now();
+    let first = dm_wrap(&a, &b, 1);
+    let second = ChannelKeyEnvelopePayload { wrapped: vec![9; 48], ..first.clone() };
+    let status = |res: RouteResult| match res {
+        RouteResult::Accepted { key_status, .. } => key_status,
+        other => panic!("{other:?}"),
+    };
+    // Between nodes nothing changes.
+    let foreign = dm_wrap(&a, &b, 7);
+    assert_eq!(status(r.process_gossip_message(&signed(&a, &foreign, ts))), None);
+
+    let state = state_for(r);
+    let answer = |raw: Vec<u8>| {
+        let (state, a) = (state.clone(), a.clone());
+        async move {
+            let (code, body) = post(&state, &a, raw).await;
+            assert_eq!(code, StatusCode::OK);
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["key_status"].clone()
+        }
+    };
+    assert_eq!(answer(signed(&a, &first, ts)).await, "stored");
+    assert_eq!(answer(signed(&a, &second, ts + 1)).await, "already_present");
+    assert_eq!(answer(signed(&a, &ChannelKeyEnvelopePayload { epoch: 7, ..second.clone() }, ts)).await, "already_present");
+    // The first one stays, and max-epoch counts it, although it is for b only.
+    let row = state.storage.get_channel_key_envelope(&first.key_scope, &b.addr, &a.addr, &first.device_id, 1).unwrap().unwrap();
+    let row: serde_json::Value = serde_json::from_slice(&row).unwrap();
+    assert_eq!(row["wrapped"], hex::encode(&first.wrapped));
+    assert_eq!(state.storage.max_channel_key_epoch_by(&first.key_scope, &a.addr, 100).unwrap(), Some(7));
+    // Not the status for which callers skip the relay.
+    let other = signed(&a, &second, ts + 2);
+    assert_eq!(status(state.router.process_message(&other)), Some(KeyStatus::DmSlotTaken));
 }
 
 #[tokio::test]

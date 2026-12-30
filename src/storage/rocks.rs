@@ -6993,6 +6993,30 @@ impl Storage {
         Ok(best)
     }
 
+    /// Highest epoch of `author`'s key wrapped to ANYBODY in a scope (`None` = no
+    /// such row). Reads keys only, at most `limit` rows of the scope.
+    pub fn max_channel_key_epoch_by(&self, key_scope: &[u8; 32], author: &str, limit: usize) -> Result<Option<u64>> {
+        let prefix = super::schema::encode_channel_key_scope_prefix(key_scope);
+        let cf = self.cf_handle(cf::CHANNEL_KEYS)?;
+        let mut iter = self.db.raw_iterator_cf(&cf);
+        iter.seek(&prefix);
+        let mut best: Option<u64> = None;
+        for _ in 0..limit {
+            let Some(key) = iter.key().filter(|k| k.starts_with(&prefix)) else { break };
+            // target 0xFF author 0xFF device_id epoch_be8
+            let mut parts = key[prefix.len()..].splitn(3, |b| *b == 0xFF);
+            let (_target, by, rest) = (parts.next(), parts.next(), parts.next().unwrap_or_default());
+            if by == Some(author.as_bytes()) {
+                if let Some(epoch) = rest.last_chunk::<8>() {
+                    best = best.max(Some(u64::from_be_bytes(*epoch)));
+                }
+            }
+            iter.next();
+        }
+        iter.status()?;
+        Ok(best)
+    }
+
     /// Get the wrapped key envelope for an exact `(scope, target, author, device, epoch)`.
     pub fn get_channel_key_envelope(
         &self,
@@ -7230,6 +7254,16 @@ mod channel_key_tests {
         assert_eq!(s.max_channel_key_epoch_for(&scope, me, "klv1peer", 100).unwrap(), Some(40));
         // The row limit bounds the walk (keys sort d1… before d2…).
         assert_eq!(s.max_channel_key_epoch_for(&scope, me, me, 2).unwrap(), Some(5));
+
+        // By author, whoever the wrap is for.
+        assert_eq!(s.max_channel_key_epoch_by(&scope, me, 100).unwrap(), Some(41));
+        assert_eq!(s.max_channel_key_epoch_by(&scope, "klv1peer", 100).unwrap(), Some(40));
+        assert_eq!(s.max_channel_key_epoch_by(&scope, "klv1m", 100).unwrap(), None);
+        assert_eq!(s.max_channel_key_epoch_by(&[7u8; 32], me, 100).unwrap(), None);
+        // An epoch may contain the separator byte.
+        s.put_channel_key_envelope_fww(&scope, "klv1peer", me, &d2, 0xFF_FF00, b"x", cap).unwrap();
+        assert_eq!(s.max_channel_key_epoch_by(&scope, me, 100).unwrap(), Some(0xFF_FF00));
+        assert_eq!(s.max_channel_key_epoch_by(&scope, me, 0).unwrap(), None, "bounded");
     }
 
     #[test]
