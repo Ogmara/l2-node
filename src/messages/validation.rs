@@ -1142,7 +1142,7 @@ pub fn validate_channel_invite(p: &ChannelInvitePayload) -> Result<(), Validatio
     if p.channel_id == 0 {
         return Err(ValidationError("channel_id must be > 0".into()));
     }
-    if p.target_user.is_empty() || !p.target_user.starts_with("klv1") {
+    if !is_bounded_klever_address(&p.target_user) {
         return Err(ValidationError("target_user must be a valid Klever address".into()));
     }
     // Validate anchor_node URL if present (mandatory for private channels,

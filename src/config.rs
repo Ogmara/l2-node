@@ -1074,6 +1074,15 @@ pub struct DmConfig {
     /// within `retention_days`).
     #[serde(default = "default_dm_max_stored_messages_per_recipient")]
     pub max_stored_messages_per_recipient: usize,
+    /// How much of that cap strangers may fill, all of them together, so that
+    /// a flood of free identities cannot block a wallet's contacts. A sender
+    /// is a stranger until the recipient has written to them or invited them to
+    /// a private channel, unless the sender is registered. `0` = no separate
+    /// share. Default 500. Slots are freed by the retention cleanup only, so
+    /// with `retention_days = 0` a used-up share stays used up until the
+    /// recipient answers someone.
+    #[serde(default = "default_dm_max_stranger_messages_per_recipient")]
+    pub max_stranger_messages_per_recipient: usize,
     /// How often the DM retention reaper sweeps `DM_MESSAGES`/`MESSAGES`/
     /// `DM_CONVERSATIONS`/`DM_EDIT_DELETE_MSGS` for rows older than
     /// `retention_days`. Each sweep is batch-capped and resumes from a
@@ -1102,6 +1111,7 @@ impl Default for DmConfig {
             retention_days: default_dm_retention_days(),
             backfill_max_age_days: default_dm_backfill_max_age_days(),
             max_stored_messages_per_recipient: default_dm_max_stored_messages_per_recipient(),
+            max_stranger_messages_per_recipient: default_dm_max_stranger_messages_per_recipient(),
             reap_interval_secs: default_dm_reap_interval_secs(),
             sync_responder_budget_burst: default_dm_sync_responder_budget_burst(),
             sync_responder_budget_refill_per_hour: default_dm_sync_responder_budget_refill_per_hour(),
@@ -1120,6 +1130,9 @@ fn default_dm_backfill_max_age_days() -> u64 {
 }
 fn default_dm_max_stored_messages_per_recipient() -> usize {
     2000
+}
+fn default_dm_max_stranger_messages_per_recipient() -> usize {
+    500
 }
 fn default_dm_reap_interval_secs() -> u64 {
     900
@@ -4622,6 +4635,10 @@ backfill_max_age_days = 30
 # (W11). Enforced by rejecting new DMs to an at-cap recipient, never by
 # evicting their existing stored messages. 0 = unlimited (test-only).
 max_stored_messages_per_recipient = 2000
+# How much of that cap strangers may fill together. A sender is a stranger until
+# the recipient has written to them or invited them to a private channel, unless
+# registered. 0 = no separate share.
+max_stranger_messages_per_recipient = 500
 # How often the DM retention reaper sweeps for expired rows (W11).
 reap_interval_secs = 900
 # dm-sync responder (l2-node 0.151.0): rolling work budget per requesting

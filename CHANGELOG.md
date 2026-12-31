@@ -5,6 +5,41 @@ All notable changes to the Ogmara L2 node will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.168.0] - 2026-12-31
+
+### Security
+
+- **A flood of new identities can no longer block a wallet's direct messages.** An inbox holds 2,000 messages per
+  wallet, and free identities could fill it, so that nobody else could write to that wallet until the messages aged
+  out (30 days by default). Now strangers share only 500 of those slots. A sender is a stranger until the recipient
+  has written to them or invited them to a private channel; registered senders are never strangers. An answer takes
+  the whole conversation out of the strangers' share. New setting: `[dm] max_stranger_messages_per_recipient`
+  (default 500, `0` = off).
+- **A direct message that arrives on another wallet's topic is ignored.** Anyone could make nodes store and pass on
+  messages to invented recipients that way.
+- **Replaying a direct message that the node refuses no longer uses up its sender's rate limit.**
+
+What this does not do: a flood can still keep *new* strangers from reaching its target until the messages age out, and
+one registered wallet or one contact can still fill an inbox alone. An inbox that was full before the update empties as
+before. An invitation from before the update counts only if the invited wallet joins after it. A refused message gets the existing
+code `dm_recipient_cap_exceeded`, so apps need no update.
+
+### Changed
+
+- When a node fetches a wallet's messages from another node and there are more keys than fit, it now gets one of the
+  wallet's own keys from each of the newest conversations (up to 2,001 messages back and 1,000 keys), so that it
+  knows the wallet's contacts. The node that answers must be on 0.168.0 for this.
+- An invitation to an address longer than 70 characters is refused.
+
+### Fixed
+
+- The count of a recipient's stored messages could drift: the client API, the network and the cleanup changed it under
+  different locks or none, and a message arriving on two paths at once was counted twice. It now has one lock and is
+  rebuilt from the stored messages at every start.
+- When a wallet's messages are fetched from other nodes, messages without a slot no longer end the transfer early.
+
+An older node can still open the database.
+
 ## [0.167.0] - 2026-12-30
 
 ### Changed

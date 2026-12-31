@@ -371,6 +371,10 @@ pub fn is_neutral_dm_sync_refusal(storage: &Storage, env_bytes: &[u8], reason: &
     let Ok(env) = rmp_serde::from_slice::<Envelope>(env_bytes) else {
         return false;
     };
+    // A full inbox, on any type this sync carries: our limits, not their fault.
+    if reason.starts_with(crate::messages::router::DM_INBOX_FULL_PREFIX) {
+        return true;
+    }
     if !is_dm_sync_v1_type(env.msg_type_u8()) {
         return false;
     }
@@ -1276,6 +1280,29 @@ pub(crate) fn dm_sync_head_envelopes(
     head
 }
 
+/// Whether a direct message is to or from `wallet`.
+pub(crate) fn is_message_of(storage: &Storage, wallet: &str, raw: &[u8]) -> bool {
+    use crate::messages::{envelope::Envelope, types::DirectMessagePayload};
+    let Ok(env) = rmp_serde::from_slice::<Envelope>(raw) else { return false };
+    rmp_serde::from_slice::<DirectMessagePayload>(&env.payload).is_ok_and(|p| p.recipient == wallet)
+        || env.author == wallet
+        || matches!(storage.resolve_wallet(&env.author), Ok(Some(ref w)) if w == wallet)
+}
+
+/// Whether the device that signed `env` still maps to `wallet` and is not
+/// revoked. Revoked = signed at or before the device's revocation tombstone
+/// (the router's delegation rule); an envelope signed after a later
+/// re-delegation counts (round-2 audit N1). Global or scoped to this wallet
+/// (round-3 audit B1).
+fn device_speaks_for(storage: &Storage, wallet: &str, env: &crate::messages::envelope::Envelope) -> bool {
+    let revoked = match storage.get_device_revoked_at_for(&env.author, wallet) {
+        Ok(Some(revoked_at)) => env.timestamp <= revoked_at,
+        Ok(None) => false,
+        Err(_) => true,
+    };
+    !revoked && matches!(storage.resolve_wallet(&env.author), Ok(Some(ref w)) if w == wallet)
+}
+
 /// The envelope that produced one of the wallet's synced records (0x3A /
 /// 0x38 / 0x33), from its recorded origin (`Storage::get_*_origin`; a row
 /// with no recorded origin — written before 0.153.0 and not yet reached by
@@ -1317,17 +1344,7 @@ fn synced_record_unit(
         // Device-signed: only while the device is unrevoked and still
         // maps to this wallet; its delegation goes first.
         unit.work += 2;
-        // Revoked = signed at or before the device's revocation
-        // tombstone (the router's delegation rule); a vault signed
-        // after a later re-delegation is served (round-2 audit N1).
-        // Global or scoped to this wallet (round-3 audit B1).
-        let revoked = match storage.get_device_revoked_at_for(&env.author, wallet) {
-            Ok(Some(revoked_at)) => env.timestamp <= revoked_at,
-            Ok(None) => false,
-            Err(_) => true,
-        };
-        let mapped = matches!(storage.resolve_wallet(&env.author), Ok(Some(ref w)) if w == wallet);
-        if revoked || !mapped {
+        if !device_speaks_for(storage, wallet, &env) {
             return unit;
         }
         if !delegated.contains(&env.author) {
@@ -1355,6 +1372,11 @@ fn synced_record_unit(
 /// [`DM_KEY_DEVICES_PER_AUTHOR`]) taking each device's newest ≤
 /// [`DM_KEYS_PER_DEVICE`] epochs; ≤ [`DM_KEY_ENVELOPE_CAP`] in total.
 ///
+/// When a cap ends the scan early, one own wrap of each
+/// remaining conversation replaces a counterpart's or a further own one (revision
+/// 2, l2-node 0.168.0). That reads one row per conversation, plus at most
+/// [`DM_KEY_SCAN_CAP`] in total where the first will not do, all charged as work.
+///
 /// `withhold_hybrid` (revision 1, l2-node 0.156.0): a record carrying
 /// `wrap_alg` is skipped and does NOT count toward the serve caps, so an
 /// older requester still gets its full share of classic wraps; every row
@@ -1366,7 +1388,29 @@ fn dm_key_unit(storage: &Storage, wallet: &str, convs: &[([u8; 32], Option<Strin
     let mut unit = DmSyncHead::default();
     let mut keys = 0usize;
     let mut examined = 0usize;
-    'convs: for (cid, peer) in convs {
+    // The original of a row, if this request may have it.
+    let original = |value: &[u8], work: &mut u64| -> Option<([u8; 32], Envelope, Vec<u8>)> {
+        let rec: serde_json::Value = serde_json::from_slice(value).ok()?;
+        let kind = rec.get("scope_kind").and_then(|v| v.as_u64());
+        if kind != Some(u64::from(crate::messages::types::key_scope_kind::DM))
+            || (withhold_hybrid && rec.get("wrap_alg").is_some())
+        {
+            return None;
+        }
+        let msg_id: [u8; 32] = hex::decode(rec.get("msg_id")?.as_str()?).ok()?.try_into().ok()?;
+        *work += 1;
+        let raw = load_content_for_sync(storage, &msg_id)?;
+        let env = rmp_serde::from_slice::<Envelope>(&raw).ok()?;
+        (env.msg_type == MessageType::ChannelKeyEnvelope).then_some((msg_id, env, raw))
+    };
+    // Where a cap ended the scan, and which envelopes may then make room.
+    const KEEP: u8 = 0; // the first own wrap of a conversation a requester accepts
+    const SURPLUS: u8 = 1; // its further own wraps
+    const COUNTERPART: u8 = 2;
+    let mut cut: Option<usize> = None;
+    let mut ranks: Vec<u8> = Vec::new();
+    let mut served: std::collections::HashSet<[u8; 32]> = std::collections::HashSet::new();
+    'convs: for (index, (cid, peer)) in convs.iter().enumerate() {
         let authors: Vec<&str> = std::iter::once(wallet).chain(peer.as_deref()).collect();
         for author in authors {
             // Prefix of one author's wraps for the wallet in this scope.
@@ -1381,6 +1425,7 @@ fn dm_key_unit(storage: &Storage, wallet: &str, convs: &[([u8; 32], Option<Strin
             device_upper.extend_from_slice(&[0xFF; 80]);
             let mut author_taken = 0usize;
             let mut author_examined = 0usize;
+            let mut kept = author != wallet;
             for _ in 0..DM_KEY_DEVICES_PER_AUTHOR {
                 let mut device: Option<Vec<u8>> = None;
                 let mut device_taken = 0usize;
@@ -1389,6 +1434,7 @@ fn dm_key_unit(storage: &Storage, wallet: &str, convs: &[([u8; 32], Option<Strin
                 let mut after: Option<Vec<u8>> = None;
                 loop {
                     if keys >= DM_KEY_ENVELOPE_CAP || examined >= DM_KEY_SCAN_CAP {
+                        cut = Some(index);
                         break 'convs;
                     }
                     let limit = (DM_KEYS_PER_DEVICE - device_taken)
@@ -1425,33 +1471,19 @@ fn dm_key_unit(storage: &Storage, wallet: &str, convs: &[([u8; 32], Option<Strin
                         examined += 1;
                         author_examined += 1;
                         after = Some(key.clone());
-                        let Ok(rec) = serde_json::from_slice::<serde_json::Value>(value) else {
-                            continue;
-                        };
-                        if rec.get("scope_kind").and_then(|v| v.as_u64())
-                            != Some(u64::from(crate::messages::types::key_scope_kind::DM))
-                        {
-                            continue;
-                        }
-                        if withhold_hybrid && rec.get("wrap_alg").is_some() {
-                            continue;
-                        }
-                        let Some(msg_id) = rec
-                            .get("msg_id")
-                            .and_then(|v| v.as_str())
-                            .and_then(|h| hex::decode(h).ok())
-                            .and_then(|b| <[u8; 32]>::try_from(b).ok())
-                        else {
-                            continue;
-                        };
-                        unit.work += 1;
-                        let original = load_content_for_sync(storage, &msg_id)
-                            .filter(|raw| {
-                                rmp_serde::from_slice::<Envelope>(raw)
-                                    .is_ok_and(|e| e.msg_type == MessageType::ChannelKeyEnvelope)
-                            });
-                        if let Some(raw) = original {
+                        if let Some((msg_id, env, raw)) = original(value, &mut unit.work) {
                             unit.envelopes.push(raw);
+                            let keep = !kept && {
+                                unit.work += 2 * u64::from(env.author != wallet);
+                                env.author == wallet || device_speaks_for(storage, wallet, &env)
+                            };
+                            kept |= keep;
+                            ranks.push(match (author == wallet, keep) {
+                                (false, _) => COUNTERPART,
+                                (true, true) => KEEP,
+                                (true, false) => SURPLUS,
+                            });
+                            served.insert(msg_id);
                             keys += 1;
                             author_taken += 1;
                             device_taken += 1;
@@ -1473,6 +1505,60 @@ fn dm_key_unit(storage: &Storage, wallet: &str, convs: &[([u8; 32], Option<Strin
                 device_upper.extend_from_slice(&device_id);
             }
         }
+    }
+    // The scan ended early: strangers with many wraps in the newest
+    // conversations can bring that about. One own wrap of each conversation
+    // still missing takes the place of a counterpart's, or else of a further own
+    // one of a conversation already represented, because it tells the requester
+    // whom the wallet knows (`storage::dm_inbox`). Requesters that speak only
+    // revision 1 do not have that rule.
+    let Some(cut) = cut.filter(|_| !withhold_hybrid) else {
+        return unit;
+    };
+    let mut further = DM_KEY_SCAN_CAP;
+    for (cid, _) in &convs[cut..] {
+        let prefix = schema::encode_channel_key_author_prefix(cid, wallet, wallet);
+        let upper = [prefix.as_slice(), &[0xFF; 80]].concat();
+        // Usually the first row will do; a requester refuses one signed by a
+        // device that is no longer the wallet's. Anybody can fill their own
+        // conversations with such rows, so looking further has one allowance.
+        let mut found = None;
+        for limit in [1, if further > 1 { DM_KEYS_PER_AUTHOR.min(further) } else { 0 }] {
+            if limit == 0 {
+                break;
+            }
+            let rows = storage.reverse_iter_cf(schema::cf::CHANNEL_KEYS, &upper, &prefix, limit).unwrap_or_default();
+            unit.work += 1 + rows.len() as u64;
+            if limit > 1 {
+                further -= rows.len();
+            }
+            for (_, value) in &rows {
+                let Some(key) = original(value, &mut unit.work) else { continue };
+                if key.1.author != wallet {
+                    unit.work += 2;
+                    if !device_speaks_for(storage, wallet, &key.1) {
+                        continue;
+                    }
+                }
+                found = Some(key);
+                break;
+            }
+            if found.is_some() || rows.len() < limit {
+                break;
+            }
+        }
+        let Some((msg_id, _, raw)) = found else { continue };
+        if !served.insert(msg_id) {
+            continue;
+        }
+        if unit.envelopes.len() >= DM_KEY_ENVELOPE_CAP {
+            let last = |rank| ranks.iter().rposition(|r| *r == rank);
+            let Some(index) = last(COUNTERPART).or_else(|| last(SURPLUS)) else { break };
+            unit.envelopes.remove(index);
+            ranks.remove(index);
+        }
+        unit.envelopes.push(raw);
+        ranks.push(KEEP);
     }
     unit
 }

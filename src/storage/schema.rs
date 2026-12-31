@@ -546,9 +546,10 @@ pub mod cf {
 
     /// recipient_wallet_address → count:8 BE — how many `DM_MESSAGES` rows
     /// currently name this wallet as `DirectMessagePayload.recipient`
-    /// (audit final pre-mainnet W11). Maintained incrementally: `+1` on
-    /// every DM store (`MessageRouter::update_indexes`), `-1` (saturating)
-    /// when the DM reaper expires a row (`NetworkService::reap_dm_messages`).
+    /// (audit final pre-mainnet W11). Maintained by `storage::dm_inbox`:
+    /// `+1` before a DM is stored, `-1` when the DM reaper expires it, and
+    /// recounted at every start. Rows that start with a zero byte are that
+    /// module's own (l2-node 0.168.0: the strangers' share).
     /// Enforces `[dm] max_stored_messages_per_recipient` by REJECTING new
     /// DMs to an at-cap recipient rather than evicting their existing
     /// stored messages — see the doc comment on

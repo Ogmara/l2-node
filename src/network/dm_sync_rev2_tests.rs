@@ -145,6 +145,111 @@ fn revision_1_request_is_withheld_hybrid_wraps_and_vault_v2() {
     assert_eq!(hybrid.count(), dm_sync::DM_KEYS_PER_DEVICE, "the device's newest epochs, served as stored");
 }
 
+/// Store an own wrap that sorts first, by a device that is not the wallet's any
+/// more: a requester refuses it.
+fn foreign_wrap(s: &Storage, w: &W, peer: &str, ts: u64) {
+    let sk = crate::crypto::generate_keypair();
+    let addr = crate::crypto::device_pubkey_to_address(&sk.verifying_key()).unwrap();
+    let (raw, id) = dm_key(&W { sk, addr }, peer, &w.addr, 9, 1, ts, None);
+    s.store_message(&id, &raw).unwrap();
+    let scope = crate::crypto::compute_conversation_id(&w.addr, peer);
+    let row = serde_json::json!({"scope_kind": crate::messages::types::key_scope_kind::DM, "msg_id": hex::encode(id)});
+    s.put_channel_key_envelope_fww(&scope, &w.addr, &w.addr, &hex::encode([9; 32]), 1, row.to_string().as_bytes(), 100)
+        .unwrap();
+}
+
+/// l2-node 0.168.0: strangers that send the wallet many wraps do not keep a new
+/// node from learning whom the wallet knows.
+#[test]
+fn a_new_node_learns_the_contacts_despite_a_flood_of_wraps() {
+    let (w, friend) = (wallet(), wallet());
+    let t = crate::util::now_ms() - DAY_MS;
+    let (r, s, _d) = router();
+    feed(&r, &dm(&friend, &w.addr, t, 16).0);
+    feed(&r, &dm_key(&w, &friend.addr, &w.addr, 1, 1, t, None).0);
+    let scope = crate::crypto::compute_conversation_id(&w.addr, &friend.addr);
+    foreign_wrap(&s, &w, &friend.addr, t);
+    for i in 0..33u64 {
+        let stranger = wallet();
+        feed(&r, &dm(&stranger, &w.addr, t + 1000 + i, 16).0);
+        for n in 0..32u64 {
+            feed(&r, &dm_key(&stranger, &w.addr, &w.addr, (n / 8) as u8 + 1, n % 8 + 1, t + 1000 + n, None).0);
+        }
+    }
+    let page = first_page(&s, &w.addr, dm_sync::DM_SYNC_REVISION_2);
+    let ids: std::collections::HashSet<_> =
+        page.envelopes.iter().map(|e| rmp_serde::from_slice::<Envelope>(e).unwrap().msg_id).collect();
+    assert_eq!(ids.len(), page.envelopes.len(), "nothing is served twice");
+    let keys = types_of(&page.envelopes).iter().filter(|m| **m == MessageType::ChannelKeyEnvelope).count();
+    assert_eq!(keys, dm_sync::DM_KEY_ENVELOPE_CAP);
+
+    let (r2, s2, _d2) = router();
+    session(&s, &r2, &s2, &w.addr, dm_sync::DM_SYNC_REVISION);
+    assert!(s2.dm_knows(&scope, &w.addr, &friend.addr).unwrap());
+}
+
+/// Nor do the wallet's own many wraps, with no counterpart's to replace.
+#[test]
+fn a_new_node_learns_the_contacts_of_a_wallet_with_many_devices() {
+    let w = wallet();
+    let friends: Vec<W> = (0..40).map(|_| wallet()).collect();
+    let t = crate::util::now_ms() - DAY_MS;
+    let (r, s, _d) = router();
+    for (i, friend) in friends.iter().enumerate() {
+        feed(&r, &dm(friend, &w.addr, t + i as u64, 16).0);
+        foreign_wrap(&s, &w, &friend.addr, t);
+        for n in 0..32u64 {
+            feed(&r, &dm_key(&w, &friend.addr, &w.addr, (n / 8) as u8 + 1, n % 8 + 1, t + n, None).0);
+        }
+    }
+    let page = first_page(&s, &w.addr, dm_sync::DM_SYNC_REVISION_2);
+    let keys = types_of(&page.envelopes).iter().filter(|m| **m == MessageType::ChannelKeyEnvelope).count();
+    assert_eq!(keys, dm_sync::DM_KEY_ENVELOPE_CAP);
+    let (r2, s2, _d2) = router();
+    session(&s, &r2, &s2, &w.addr, dm_sync::DM_SYNC_REVISION);
+    for friend in &friends {
+        let scope = crate::crypto::compute_conversation_id(&w.addr, &friend.addr);
+        assert!(s2.dm_knows(&scope, &w.addr, &friend.addr).unwrap());
+    }
+}
+
+/// Rows that cannot be served must not make a page expensive: anybody can
+/// create them for a wallet of their own.
+#[test]
+fn unusable_wraps_do_not_make_the_key_unit_expensive() {
+    let w = wallet();
+    let (_r, s, _d) = router();
+    let device = {
+        let sk = crate::crypto::generate_keypair();
+        let addr = crate::crypto::device_pubkey_to_address(&sk.verifying_key()).unwrap();
+        W { sk, addr }
+    };
+    let kind = crate::messages::types::key_scope_kind::DM;
+    let put = |scope: &[u8; 32], epoch: u64, id: &[u8; 32]| {
+        let row = serde_json::json!({"scope_kind": kind, "msg_id": hex::encode(id)}).to_string();
+        s.put_channel_key_envelope_fww(scope, &w.addr, &w.addr, &hex::encode([9; 32]), epoch, row.as_bytes(), 100)
+            .unwrap();
+    };
+    // By a device that is not the wallet's; one envelope is enough for all rows.
+    let (raw, id) = dm_key(&device, &w.addr, &w.addr, 9, 1, 1, None);
+    s.store_message(&id, &raw).unwrap();
+    let convs: Vec<([u8; 32], Option<String>)> = (0..600u32)
+        .map(|n| {
+            let mut scope = [0; 32];
+            scope[..4].copy_from_slice(&n.to_be_bytes());
+            (scope, None)
+        })
+        .collect();
+    for (scope, _) in &convs {
+        (1..=40).for_each(|epoch| put(scope, epoch, &id));
+    }
+    let unit = dm_sync::head_unit(&s, &w.addr, &convs, dm_sync::HEAD_STAGE_KEYS);
+    // Scan and allowance: 4,000 rows each, at most 4 units a row; and one row
+    // of each conversation, at most 6 units.
+    let bound = 2 * 4 * dm_sync::DM_KEY_SCAN_CAP + 6 * convs.len();
+    assert!(unit.work <= bound as u64, "{} > {bound}", unit.work);
+}
+
 /// Withheld rows count toward the per-author scan cap: behind exactly
 /// `DM_KEY_SCAN_PER_AUTHOR` hybrid wraps a revision-1 requester gets no
 /// classic wrap; one fewer and it gets the newest classic one.

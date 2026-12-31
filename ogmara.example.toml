@@ -385,6 +385,10 @@ backfill_max_age_days = 30
 # (W11). Enforced by rejecting new DMs to an at-cap recipient, never by
 # evicting their existing stored messages. 0 = unlimited (test-only).
 max_stored_messages_per_recipient = 2000
+# How much of that cap strangers may fill together. A sender is a stranger until
+# the recipient has written to them or invited them to a private channel, unless
+# registered. 0 = no separate share.
+max_stranger_messages_per_recipient = 500
 # How often the DM retention reaper sweeps for expired rows (W11).
 reap_interval_secs = 900
 # dm-sync responder (l2-node 0.151.0): rolling work budget per requesting

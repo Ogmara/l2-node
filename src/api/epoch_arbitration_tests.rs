@@ -504,6 +504,38 @@ fn hybrid_wrap_shape_rules() {
     assert!(v.get("wrap_alg").is_none() && v.get("kem_ct").is_none());
 }
 
+/// l2-node 0.168.0: the copy of a key for the wallet's own device is all that
+/// the wallet's other nodes see of an answer.
+#[test]
+fn a_key_for_an_own_device_makes_the_peer_a_contact() {
+    let (r, _d) = router();
+    let (a, b) = (wallet(1), wallet(2));
+    let ts = now();
+    let dm = |n: u64| {
+        let p = crate::messages::types::DirectMessagePayload {
+            recipient: a.addr.clone(),
+            conversation_id: crypto::compute_conversation_id(&b.addr, &a.addr),
+            content: vec![1],
+            nonce: [0; 24],
+            key_epoch: 1,
+            reply_to: None,
+            attachments: vec![],
+        };
+        sign_env(&b, MessageType::DirectMessage, rmp_serde::to_vec_named(&p).unwrap(), ts + n)
+    };
+    let strangers = || r.storage().dm_stranger_count(&a.addr).unwrap();
+    assert!(matches!(r.process_message(&dm(0)), RouteResult::Accepted { .. }));
+    // The sender's own key does not make them a contact.
+    assert!(matches!(r.process_message(&signed(&b, &dm_wrap(&b, &a, 1), ts)), RouteResult::Accepted { .. }));
+    assert!(matches!(r.process_message(&dm(1)), RouteResult::Accepted { .. }));
+    assert_eq!(strangers(), 2);
+    let own = ChannelKeyEnvelopePayload { target: a.addr.clone(), ..dm_wrap(&a, &b, 1) };
+    assert!(matches!(r.process_message(&signed(&a, &own, ts)), RouteResult::Accepted { .. }));
+    assert_eq!(strangers(), 0);
+    assert!(matches!(r.process_message(&dm(2)), RouteResult::Accepted { .. }));
+    assert_eq!(strangers(), 0);
+}
+
 #[test]
 fn activation_refuses_classic_wraps_and_legacy_0x60() {
     let (r, _d) = router();

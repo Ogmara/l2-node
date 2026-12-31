@@ -201,7 +201,7 @@ fn stat_counter_merge(
 
 /// Most rows per table the startup recount of users and channels reads
 /// ([`Storage::recount_users_and_channels_at_start`]).
-const MAX_STARTUP_RECOUNT_ROWS: u64 = 200_000;
+pub(crate) const MAX_STARTUP_RECOUNT_ROWS: u64 = 200_000;
 
 /// The signed envelope that produced a stored `settings_sync` / `key_vault`
 /// row (l2-node 0.153.0, G4): its `msg_id` (dm-sync serves the row by
@@ -562,12 +562,13 @@ pub struct Storage {
     /// shared by every clone) because the API router and the network
     /// router are separate instances (security audit round 1, finding 1).
     enc_key_lock: Arc<std::sync::Mutex<()>>,
+    /// Guards the direct-message inbox counters (`storage::dm_inbox`).
+    dm_inbox_lock: Arc<std::sync::Mutex<()>>,
     /// Serializes `add_channel_member`/`remove_channel_member_and_raise_epoch_floor`
     /// (audit final pre-mainnet W18) — both read-modify-write the SAME
     /// `CHANNELS` row (`member_count`, and for private channels
     /// `key_epoch_floor`). One global (not per-channel) lock, same
-    /// tolerance already accepted for `dm_recipient_cap_lock` (a
-    /// `MessageRouter` field, `messages/router.rs`), which gates a far
+    /// tolerance already accepted for `dm_inbox_lock`, which gates a far
     /// hotter path (every `DirectMessage`) than channel
     /// join/leave/kick/ban ever will. `Arc` for the same cross-clone reason
     /// as `pending_channel_delete_lock`.
@@ -832,6 +833,7 @@ impl Storage {
             db: Arc::new(db),
             pending_channel_delete_lock: Arc::new(std::sync::Mutex::new(())),
             enc_key_lock: Arc::new(std::sync::Mutex::new(())),
+            dm_inbox_lock: Arc::new(std::sync::Mutex::new(())),
             channel_membership_lock: Arc::new(std::sync::Mutex::new(())),
             channel_key_envelope_lock: Arc::new(std::sync::Mutex::new(())),
             social_counters_lock: Arc::new(std::sync::Mutex::new(())),
@@ -1062,6 +1064,17 @@ impl Storage {
     /// held across an await; storage-only critical sections.
     pub fn enc_key_lock(&self) -> std::sync::MutexGuard<'_, ()> {
         self.enc_key_lock.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// See the field doc.
+    pub(super) fn dm_inbox_lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.dm_inbox_lock.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// An iterator for callers that must tell a read error (`status`) from the
+    /// end of the table.
+    pub(super) fn raw_iter_cf(&self, cf_name: &str) -> Result<rocksdb::DBRawIteratorWithThreadMode<'_, RocksDb>> {
+        Ok(self.db.raw_iterator_cf(&self.cf_handle(cf_name)?))
     }
 
     /// Execute a write batch atomically across multiple column families.
@@ -3699,6 +3712,7 @@ impl Storage {
 
     /// Read the number of `DM_MESSAGES` rows currently attributed to `recipient`
     /// (`DM_RECIPIENT_MSG_COUNTS`). Missing/malformed entries read as 0.
+    #[cfg(test)]
     pub fn get_dm_recipient_count(&self, recipient: &[u8]) -> Result<u64> {
         match self.get_cf(cf::DM_RECIPIENT_MSG_COUNTS, recipient)? {
             Some(bytes) if bytes.len() == 8 => {
@@ -3708,16 +3722,16 @@ impl Storage {
         }
     }
 
-    /// Increment `recipient`'s stored-DM count by 1. Called once per stored
-    /// `DirectMessage`, from `MessageRouter::update_indexes`.
+    /// Test fixture: `storage::dm_inbox` counts new messages.
+    #[cfg(test)]
     pub fn increment_dm_recipient_count(&self, recipient: &[u8]) -> Result<u64> {
         let new_val = self.get_dm_recipient_count(recipient)? + 1;
         self.put_cf(cf::DM_RECIPIENT_MSG_COUNTS, recipient, &new_val.to_be_bytes())?;
         Ok(new_val)
     }
 
-    /// Decrement `recipient`'s stored-DM count by 1, saturating at zero.
-    /// Called once per reaped `DM_MESSAGES` row, from the DM retention reaper.
+    /// Test fixture: what a node before 0.168.0 does for a reaped message.
+    #[cfg(test)]
     pub fn decrement_dm_recipient_count(&self, recipient: &[u8]) -> Result<u64> {
         let new_val = self.get_dm_recipient_count(recipient)?.saturating_sub(1);
         self.put_cf(cf::DM_RECIPIENT_MSG_COUNTS, recipient, &new_val.to_be_bytes())?;

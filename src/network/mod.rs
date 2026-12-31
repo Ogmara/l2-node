@@ -2589,6 +2589,9 @@ pub(crate) struct DmSyncTally {
     /// (neutral, dropped or refused; l2-node 0.156.0). A head carrying one
     /// is never reported complete: the vault exists but did not land here.
     pub vault_v2_unapplied: usize,
+    /// The wallet's direct messages (counted in `neutral` as well) that this node has no
+    /// inbox slot for (l2-node 0.168.0).
+    pub inbox_full: usize,
 }
 
 /// Validate and apply one dm-sync page for `wallet` (Phase 2; factored out
@@ -2685,6 +2688,8 @@ fn tally_one_dm_sync_envelope(
         RouteResult::Rejected(reason) if dm_sync::is_neutral_dm_sync_refusal(storage, env_bytes, &reason) => {
             debug!(peer = %peer, msg_type = ?msg_type, reason = %reason, "dm-sync: envelope refused by router (neutral)");
             t.neutral += 1;
+            let full = reason.starts_with(crate::messages::router::DM_INBOX_FULL_PREFIX);
+            t.inbox_full += usize::from(full && dm_sync::is_message_of(storage, wallet, env_bytes));
         }
         RouteResult::Rejected(reason) | RouteResult::Invalid(reason) => {
             warn!(peer = %peer, reason = %reason, "dm-sync: envelope rejected by router");
@@ -2987,6 +2992,7 @@ impl NetworkService {
             counters.clone(),
             config.api.rate_limits.clone(),
         )
+        .with_dm_config(&dm_config)
         .with_hot_topics_config(config.hot_topics.clone())
         // Security-audit finding (2026-10-06): this network-layer router
         // handles EVERY gossip/reconcile/private-channel-sync/news/dm/
@@ -3693,8 +3699,8 @@ impl NetworkService {
     /// envelope's `MESSAGES[msg_id]` content, opportunistically deletes any
     /// `DELETION_MARKERS[msg_id]` (cheap, msg_id already in hand), and — only
     /// for Pass A (`decrement_counter`) — decrements the recipient's
-    /// `DM_RECIPIENT_MSG_COUNTS` entry (paired with the increment in
-    /// `MessageRouter::update_indexes`; edit/delete envelopes are never
+    /// `DM_RECIPIENT_MSG_COUNTS` entry (paired with the reservation in
+    /// `MessageRouter::reserve_dm_recipient_slot`; edit/delete envelopes are never
     /// indexed into `DM_MESSAGES` so they were never counted, W6 note).
     /// The tricky key-parsing/cutoff decision is factored into the pure
     /// `plan_dm_msg_shaped_reap` (unit tested); this method is just the I/O
@@ -3728,18 +3734,10 @@ impl NetworkService {
             let msg_id = &key[40..72];
             let _ = self.storage.delete_cf(cf_name, key);
             if decrement_counter {
-                if let Ok(Some(content)) = self.storage.get_cf(schema::cf::MESSAGES, msg_id) {
-                    if let Ok(envelope) = rmp_serde::from_slice::<crate::messages::envelope::Envelope>(&content) {
-                        if let Ok(payload) =
-                            rmp_serde::from_slice::<crate::messages::types::DirectMessagePayload>(
-                                &envelope.payload,
-                            )
-                        {
-                            let _ = self
-                                .storage
-                                .decrement_dm_recipient_count(payload.recipient.as_bytes());
-                        }
-                    }
+                // Before the message goes: an old one has no other record.
+                let recipient = || self.storage.dm_stored_recipient(msg_id).ok().flatten();
+                if let Err(e) = self.storage.dm_release_slot(msg_id, recipient) {
+                    warn!(error = %e, "Failed to free the slot of a reaped direct message");
                 }
             }
             let _ = self.storage.delete_cf(schema::cf::MESSAGES, msg_id);
@@ -4405,7 +4403,7 @@ impl NetworkService {
                         // `.validate_messages()`, so EVERY received message must
                         // produce a validation result or relay stalls.
                         let acceptance =
-                            self.handle_gossip_message(propagation_source, &message.data);
+                            self.handle_gossip_message(propagation_source, &message.topic, &message.data);
                         let _ = self
                             .swarm
                             .behaviour_mut()
@@ -6345,7 +6343,7 @@ impl NetworkService {
                 &peer,
             );
         }
-        let DmSyncTally { admitted, dropped, neutral, head: head_count, vault_v2_unapplied } = tally;
+        let DmSyncTally { admitted, dropped, neutral, head: head_count, vault_v2_unapplied, inbox_full } = tally;
         info!(peer = %peer, wallet = %wallet, received = count, admitted, dropped, neutral, has_more = response.has_more, "dm-sync: applied batch");
         if first {
             self.dm_first_page_seen(&wallet, clean_revision_2 && vault_v2_unapplied == 0, withheld || vault_v2_unapplied > 0);
@@ -6381,9 +6379,11 @@ impl NetworkService {
         };
         let head_still_open = head != dm_sync::HeadAsk::Done;
 
-        // Audit final pre-mainnet W9: requester-side paging budget.
+        // Audit final pre-mainnet W9: requester-side paging budget. Pages of
+        // strangers' messages we have no slot for must not hide the contacts'
+        // conversations behind them; the page count still bounds the session.
         let pages_fetched = pending.pages_fetched + 1;
-        let consecutive_unproductive_pages = if admitted > 0 {
+        let consecutive_unproductive_pages = if admitted > 0 || inbox_full > 0 {
             0
         } else {
             pending.consecutive_unproductive_pages + 1
@@ -10521,6 +10521,7 @@ impl NetworkService {
     fn handle_gossip_message(
         &mut self,
         propagation_source: PeerId,
+        topic: &libp2p::gossipsub::TopicHash,
         data: &[u8],
     ) -> libp2p::gossipsub::MessageAcceptance {
         // Track incoming bytes and messages for dashboard metrics
@@ -10534,7 +10535,9 @@ impl NetworkService {
         let budget_map = &mut self.pq_sig_budget;
         let result = self
             .router
-            .process_gossip_message_budgeted(data, &mut || check_pq_sig_budget(budget_map, propagation_source));
+            .process_gossip_message_budgeted(data, topic.as_str(), &mut || {
+                check_pq_sig_budget(budget_map, propagation_source)
+            });
         // The gossipsub verdict is a pure function of the router result
         // (`gossip_acceptance_for`, unit-tested); the arms below only add
         // logging/metrics/side effects.

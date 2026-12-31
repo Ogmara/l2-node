@@ -2071,6 +2071,12 @@ impl Node {
         if let Err(e) = storage.recount_users_and_channels_at_start() {
             warn!(error = %e, "Failed to recount users and channels");
         }
+        // Likewise the direct-message inboxes: a lost slot would be lost for good.
+        match storage.dm_recount(crate::storage::rocks::MAX_STARTUP_RECOUNT_ROWS as usize) {
+            Ok(true) => {}
+            Ok(false) => info!("Too many direct messages to recount; keeping the stored counters"),
+            Err(e) => warn!(error = %e, "Failed to recount direct-message inboxes"),
+        }
 
         // Normalize channel_type values from string to u8 (one-time migration)
         let ct_normalized = storage.get_stat(state_keys::CHANNEL_TYPE_NORMALIZED)? > 0;
@@ -3382,6 +3388,7 @@ impl Node {
             network_counters.clone(),
             self.config.api.rate_limits.clone(),
         )
+        .with_dm_config(&self.config.dm)
         .with_hot_topics_config(self.config.hot_topics.clone())
         .with_channel_verify_config(self.config.channel_verify.clone());
 

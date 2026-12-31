@@ -13,6 +13,7 @@
 //! 10. Notify local clients (WebSocket push)
 //! 11. Check mention notifications
 
+use crate::storage::dm_inbox::{DmArrival, DmSlotRefusal};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -541,18 +542,8 @@ pub struct MessageRouter {
     /// (`DmConfig::max_stored_messages_per_recipient`, audit final
     /// pre-mainnet W11). `0` = unlimited. See `reserve_dm_recipient_slot`.
     dm_recipient_cap: usize,
-    /// Guards the read-then-write in `reserve_dm_recipient_slot` (Security
-    /// Audit follow-up, W11): `process_message` is called concurrently from
-    /// many Axum handlers against this same shared `MessageRouter`, so the
-    /// cap check and the counter increment must happen as one atomic step
-    /// under this lock — otherwise concurrent `DirectMessage`s to the same
-    /// recipient can all pass a separate check before any of them
-    /// increments, overshooting the configured cap. Global (not
-    /// per-recipient): the critical section is two cheap RocksDB point
-    /// operations (no content write inside the lock — `store_message`
-    /// happens in Step 8, after the reservation), so contention cost is
-    /// negligible relative to the rest of the pipeline.
-    dm_recipient_cap_lock: std::sync::Mutex<()>,
+    /// Share of that cap open to strangers (`storage::dm_inbox`). `0` = off.
+    dm_stranger_cap: usize,
     /// Local-ingress per-(wallet, channel scope) key-envelope windows
     /// (60/min), separate from `rate_limits` so they can be pruned on their
     /// own 60 s schedule.
@@ -627,6 +618,21 @@ pub const MESSAGE_TOO_LARGE_PREFIX: &str = "message_too_large: ";
 /// field names (Step 4b1b, l2-node 0.167.0). Local ingress only.
 pub const PAYLOAD_NOT_A_MAP_PREFIX: &str = "payload_not_a_map: ";
 
+/// Rejection-reason prefix of a direct message the recipient's inbox has no
+/// slot for (Step 7g). Also given for the strangers' share: clients know it.
+pub const DM_INBOX_FULL_PREFIX: &str = "dm_recipient_cap_exceeded: ";
+
+/// The router's answer to a direct message that asked for a slot.
+fn dm_slot_result<T>(slot: Result<Result<T, DmSlotRefusal>>, recipient: &str) -> Result<(), RouteResult> {
+    let why = match slot {
+        Ok(Ok(_)) => return Ok(()),
+        Ok(Err(DmSlotRefusal::Full)) => "has reached the max stored DM count",
+        Ok(Err(DmSlotRefusal::StrangerShare)) => "takes no more messages from unknown senders",
+        Err(e) => return Err(RouteResult::Rejected(internal_error("storage", e))),
+    };
+    Err(RouteResult::Rejected(format!("{DM_INBOX_FULL_PREFIX}recipient {recipient} {why}")))
+}
+
 /// `true` for every sync-path refusal that is NEUTRAL for a requester's
 /// session evidence (neither progress nor taint): a ban / mute refusal
 /// (`is_moderation_refusal`), a reaction to an unknown target or a message above
@@ -635,6 +641,8 @@ pub fn is_neutral_sync_refusal(reason: &str) -> bool {
     is_moderation_refusal(reason)
         || reason.starts_with(REACTION_TARGET_UNKNOWN_PREFIX)
         || reason.starts_with(MESSAGE_TOO_LARGE_PREFIX)
+        // Limits differ per node, and an honest peer holds what we cannot take.
+        || reason.starts_with(DM_INBOX_FULL_PREFIX)
         || is_pq_neutral_refusal(reason)
 }
 
@@ -1205,11 +1213,17 @@ impl MessageRouter {
             pow,
             network,
             dm_recipient_cap,
-            dm_recipient_cap_lock: std::sync::Mutex::new(()),
+            dm_stranger_cap: crate::config::DmConfig::default().max_stranger_messages_per_recipient,
             counters,
             hot_topics_config: crate::config::HotTopicsConfig::default(),
             channel_verify_config: crate::config::ChannelVerifyConfig::default(),
         }
+    }
+
+    /// Apply the operator's direct-message inbox limits (`[dm]`).
+    pub fn with_dm_config(mut self, cfg: &crate::config::DmConfig) -> Self {
+        self.dm_stranger_cap = cfg.max_stranger_messages_per_recipient;
+        self
     }
 
     /// Override the trending-hashtag aggregation policy (production wiring —
@@ -1311,12 +1325,20 @@ impl MessageRouter {
     /// refusal class (`pq_sig_budget_class`) `budget` is asked once, before
     /// any signature work; `false` drops it as `Rejected` (gossip `Ignore`)
     /// without the signature check and without seen-caching.
-    pub fn process_gossip_message_budgeted(&self, raw_bytes: &[u8], budget: &mut dyn FnMut() -> bool) -> RouteResult {
-        self.process_message_budgeted(raw_bytes, Ingress::Gossip, None, Some(budget))
+    ///
+    /// `topic` is the one it came in on: a direct message counts only on its
+    /// recipient's (l2-node 0.168.0).
+    pub fn process_gossip_message_budgeted(
+        &self,
+        raw_bytes: &[u8],
+        topic: &str,
+        budget: &mut dyn FnMut() -> bool,
+    ) -> RouteResult {
+        self.process_message_budgeted(raw_bytes, Ingress::Gossip, None, Some(budget), Some(topic))
     }
 
     fn process_message_inner(&self, raw_bytes: &[u8], ingress: Ingress, now_override: Option<u64>) -> RouteResult {
-        self.process_message_budgeted(raw_bytes, ingress, now_override, None)
+        self.process_message_budgeted(raw_bytes, ingress, now_override, None, None)
     }
 
     fn process_message_budgeted(
@@ -1325,6 +1347,7 @@ impl MessageRouter {
         ingress: Ingress,
         now_override: Option<u64>,
         budget: Option<&mut dyn FnMut() -> bool>,
+        topic: Option<&str>,
     ) -> RouteResult {
         let is_sync = ingress == Ingress::Sync;
         // Step 1: Deserialize
@@ -1611,6 +1634,15 @@ impl MessageRouter {
             return result;
         }
 
+        // Step 5c (l2-node 0.168.0): a direct message that this node will not
+        // take. Before Step 6, because a refused message is not remembered:
+        // anybody could replay it and use up its sender's rate limit.
+        if !is_sync && envelope.msg_type == MessageType::DirectMessage {
+            if let Err(result) = self.check_dm_delivery(&envelope, &resolved_author, topic, now_ms) {
+                return result;
+            }
+        }
+
         // Step 6 for key envelopes: local ingress only, two buckets, refused
         // attempts consume nothing (see `key_envelope_rate_limit`).
         if envelope.msg_type == MessageType::ChannelKeyEnvelope {
@@ -1746,8 +1778,8 @@ impl MessageRouter {
         // evicts. Must run BEFORE Step 8's unconditional store, or a
         // rejected message would still consume disk as an orphaned,
         // unindexed MESSAGES row.
-        if let Err(e) = self.reserve_dm_recipient_slot(&envelope) {
-            return RouteResult::Rejected(wrap_rejection("dm_recipient_cap_exceeded", e));
+        if let Err(result) = self.reserve_dm_recipient_slot(&envelope, &resolved_author, now_ms) {
+            return result;
         }
 
         // Step 7h (l2-node 0.143.0): key-epoch arbitration for channel-scope
@@ -1819,12 +1851,8 @@ impl MessageRouter {
             // actually stored, so it must not count against the recipient's
             // cap (W11 Security Audit follow-up).
             if envelope.msg_type == MessageType::DirectMessage {
-                if let Ok(payload) =
-                    rmp_serde::from_slice::<DirectMessagePayload>(&envelope.payload)
-                {
-                    let _ = self
-                        .storage
-                        .decrement_dm_recipient_count(payload.recipient.as_bytes());
+                if let Err(e) = self.storage.dm_release_slot(&envelope.msg_id, || None) {
+                    warn!(error = %e, "Failed to free the slot of a direct message that was not stored");
                 }
             }
             return RouteResult::Rejected(internal_error("storage", e));
@@ -3043,21 +3071,11 @@ impl MessageRouter {
         Ok(())
     }
 
-    /// Per-recipient DM storage cap (audit final pre-mainnet W11). Only gates
-    /// `DirectMessage` (edits/deletes/reactions don't grow `DM_MESSAGES`).
-    /// Atomically CHECKS the cap and, if under it, immediately INCREMENTS
-    /// the counter — both under `dm_recipient_cap_lock` — rather than
-    /// checking here and incrementing later in `update_indexes` (Security
-    /// Audit follow-up: `process_message` runs concurrently across Axum
-    /// handlers against one shared `MessageRouter`/`Storage`, and
-    /// `Storage::increment_dm_recipient_count` is a plain read-then-write,
-    /// not an atomic RMW — a separate check-then-later-increment left a
-    /// TOCTOU window where concurrent `DirectMessage`s to the same
-    /// recipient could all pass the check before any of them incremented,
-    /// overshooting the cap, repeatably, per burst of concurrency). If a
-    /// LATER step rejects the envelope (e.g. Step 8's storage write fails),
-    /// the caller must roll back this reservation — see the `store_message`
-    /// error path below.
+    /// Per-recipient DM storage cap (audit final pre-mainnet W11), with the
+    /// share for strangers (`storage::dm_inbox`). Only gates `DirectMessage`
+    /// (edits/deletes/reactions don't grow `DM_MESSAGES`). Check and count
+    /// happen together under one lock in `Storage`; if a later step fails, the
+    /// caller frees the slot again.
     ///
     /// Deliberately REJECTS the new message rather than evicting the
     /// recipient's oldest stored one: `DirectMessagePayload.recipient` is an
@@ -3075,33 +3093,60 @@ impl MessageRouter {
     /// within `retention_days` before the reaper frees space also sees new
     /// DMs rejected — acceptable given the cap (default 2000) is set well
     /// above organic single-recipient volume.
-    fn reserve_dm_recipient_slot(&self, envelope: &Envelope) -> Result<(), String> {
-        if envelope.msg_type != MessageType::DirectMessage || self.dm_recipient_cap == 0 {
+    fn reserve_dm_recipient_slot(
+        &self,
+        envelope: &Envelope,
+        resolved_author: &str,
+        now_ms: u64,
+    ) -> Result<(), RouteResult> {
+        if envelope.msg_type != MessageType::DirectMessage {
             return Ok(());
         }
         let payload = match rmp_serde::from_slice::<DirectMessagePayload>(&envelope.payload) {
             Ok(p) => p,
             Err(_) => return Ok(()), // malformed → let validation reject it
         };
-        let _guard = self
-            .dm_recipient_cap_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let count = self
-            .storage
-            .get_dm_recipient_count(payload.recipient.as_bytes())
-            .unwrap_or(0);
-        if count >= self.dm_recipient_cap as u64 {
-            return Err(format!(
-                "recipient {} has reached the max stored DM count ({})",
-                payload.recipient, self.dm_recipient_cap
-            ));
+        let arrival = self.dm_arrival(envelope, &payload, resolved_author, now_ms);
+        let slot = self.storage.dm_reserve_slot(&arrival, self.dm_recipient_cap, self.dm_stranger_cap);
+        dm_slot_result(slot, &payload.recipient)
+    }
+
+    /// Step 5c: whether this node takes a direct message here and now. Changes
+    /// nothing; Step 7g decides again when it takes the slot.
+    fn check_dm_delivery(
+        &self,
+        envelope: &Envelope,
+        resolved_author: &str,
+        topic: Option<&str>,
+        now_ms: u64,
+    ) -> Result<(), RouteResult> {
+        let Ok(payload) = rmp_serde::from_slice::<DirectMessagePayload>(&envelope.payload) else {
+            return Ok(()); // malformed → let validation reject it
+        };
+        // Nodes follow only the topics of their own users. A message on another
+        // wallet's topic would be stored, and passed on, for nobody.
+        if topic.is_some_and(|t| t != crate::network::gossip::dm_topic(&self.network, &payload.recipient)) {
+            return Err(RouteResult::Rejected("direct message on another wallet's topic".into()));
         }
-        let _ = self
-            .storage
-            .increment_dm_recipient_count(payload.recipient.as_bytes());
-        Ok(())
-        // `_guard` drops here, releasing the lock.
+        let arrival = self.dm_arrival(envelope, &payload, resolved_author, now_ms);
+        let slot = self.storage.dm_check_slot(&arrival, self.dm_recipient_cap, self.dm_stranger_cap);
+        dm_slot_result(slot, &payload.recipient)
+    }
+
+    fn dm_arrival<'a>(
+        &self,
+        envelope: &'a Envelope,
+        payload: &'a DirectMessagePayload,
+        sender: &'a str,
+        now_ms: u64,
+    ) -> DmArrival<'a> {
+        DmArrival {
+            msg_id: &envelope.msg_id,
+            conversation_id: &payload.conversation_id,
+            sender,
+            recipient: &payload.recipient,
+            sender_registered: self.is_registered_cached(sender, now_ms),
+        }
     }
 
     fn check_readonly_channel(&self, envelope: &Envelope, resolved_author: &str) -> Result<(), String> {
@@ -4469,6 +4514,7 @@ impl MessageRouter {
             // cutoff, inviter authority) INSIDE it, immediately before the
             // write.
             Ok(v) => {
+                self.note_inviter(author, &v);
                 let _ = self.storage.add_channel_member_checked(
                     channel_id,
                     author,
@@ -4837,6 +4883,17 @@ impl MessageRouter {
         self.verify_private_join(channel_id, caller, now_ms, invite, false)
     }
 
+    /// The inviter of a verified join knows the invited wallet
+    /// (`storage::dm_inbox`). The invitation itself travels to the invitee, so
+    /// the inviter's other nodes learn of it only from the join.
+    fn note_inviter(&self, invited: &str, v: &VerifiedJoin) {
+        if let Some(facts) = &v.invite {
+            if let Err(e) = self.storage.dm_note_invited(&facts.inviter, invited) {
+                warn!(error = %e, "Failed to note an invited wallet as a contact");
+            }
+        }
+    }
+
     /// `federate_channel`'s final insert (security audit W2): the same
     /// lock-protected, removal-aware insert as a `ChannelJoin` apply, with
     /// `recheck_join_locked` as the in-lock precheck, so a kick/ban/
@@ -4850,6 +4907,8 @@ impl MessageRouter {
         now_ms: u64,
         v: &VerifiedJoin,
     ) -> Result<bool> {
+        // Here, because the `ChannelJoin` that follows finds a member already.
+        self.note_inviter(caller, v);
         // The creator federating/refreshing their own channel without a
         // member row is (re)added with role "creator", never "member"
         // (round-3 audit N4) — the same role `ChannelCreate` gives them.
@@ -5237,6 +5296,19 @@ impl MessageRouter {
                             envelope.timestamp,
                             "member",
                         );
+                    }
+                }
+            }
+            MessageType::ChannelInvite => {
+                // Grants nothing in the channel (see `verify_private_join`);
+                // it only says that the inviter knows the invited wallet.
+                if let Ok(p) = rmp_serde::from_slice::<ChannelInvitePayload>(&envelope.payload) {
+                    let private = matches!(
+                        self.channel_gate_info(p.channel_id),
+                        Ok(ChannelGateInfo::Known { private: true, .. } | ChannelGateInfo::Unknown { private: true })
+                    );
+                    if private {
+                        self.storage.dm_note_invited(resolved_author, &p.target_user)?;
                     }
                 }
             }
@@ -5965,8 +6037,8 @@ impl MessageRouter {
                     }
                 }
             }
-            // ChannelInvite has NO apply-step side effect any more (l2-node
-            // 0.140.0, B4). It used to write a `CHANNEL_INVITES` row that
+            // ChannelInvite grants nothing in the channel any more (l2-node
+            // 0.140.0, B4; its arm above only notes a contact). It used to write a `CHANNEL_INVITES` row that
             // `ChannelJoin` trusted as bare proof of invitation — a derived
             // grant that was never pruned and (with `invite_links_disabled`
             // never written) never actually consulted for anything. The
@@ -6893,7 +6965,7 @@ impl MessageRouter {
                     // participant's conv_key coexists). (Channel epoch keys are a single
                     // group key stored author-agnostically by Step 7h.)
                     let store_author = resolved_author;
-                    match self.storage.put_channel_key_envelope_fww(
+                    let stored = self.storage.put_channel_key_envelope_fww(
                         &p.key_scope,
                         &p.target,
                         store_author,
@@ -6901,7 +6973,8 @@ impl MessageRouter {
                         p.epoch,
                         &record,
                         MAX_CHANNEL_KEY_ENVELOPES_PER_SCOPE,
-                    )? {
+                    )?;
+                    match stored {
                         crate::storage::rocks::KeyEnvelopeStore::Stored => {
                             debug!(epoch = p.epoch, target = %p.target, "Channel key envelope stored");
                         }
@@ -6911,6 +6984,11 @@ impl MessageRouter {
                         crate::storage::rocks::KeyEnvelopeStore::ScopeFull => {
                             warn!(target = %p.target, key_scope = %hex::encode(p.key_scope), "Channel key envelope rejected: scope full");
                         }
+                    }
+                    // Whoever makes a key answers: the other side is no
+                    // stranger to them (`storage::dm_inbox`).
+                    if stored != crate::storage::rocks::KeyEnvelopeStore::ScopeFull {
+                        self.storage.dm_note_answered(&p.key_scope, resolved_author)?;
                     }
                 }
             }
@@ -12168,6 +12246,89 @@ mod dm_recipient_cap_tests {
         rmp_serde::to_vec_named(&envelope).unwrap()
     }
 
+    fn limited_router(stranger_cap: usize) -> (MessageRouter, TempDir) {
+        let (r, dir) = router_with_cap(100);
+        let cfg = crate::config::DmConfig {
+            max_stranger_messages_per_recipient: stranger_cap,
+            ..Default::default()
+        };
+        (r.with_dm_config(&cfg), dir)
+    }
+
+    fn refused(res: RouteResult, why: &str) {
+        match res {
+            RouteResult::Rejected(reason) => {
+                assert!(reason.starts_with(DM_INBOX_FULL_PREFIX) && reason.contains(why), "{reason}");
+                assert!(is_neutral_sync_refusal(&reason));
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    fn accepted(res: RouteResult) {
+        assert!(matches!(res, RouteResult::Accepted { .. }), "{res:?}");
+    }
+
+    /// What an app does before its first message: a key for its own device.
+    fn answer(r: &MessageRouter, wallet: &ed25519_dalek::SigningKey, peer: &str) {
+        let me = crypto::pubkey_to_address(&wallet.verifying_key()).unwrap();
+        let scope = crypto::compute_conversation_id(&me, peer);
+        r.storage.put_channel_key_envelope_fww(&scope, &me, &me, &"aa".repeat(32), 1, b"k", 10).unwrap();
+        r.storage.dm_note_answered(&scope, &me).unwrap();
+    }
+
+    #[test]
+    fn a_flood_of_new_identities_does_not_block_a_contact() {
+        let (r, _dir) = limited_router(2);
+        let victim = crypto::generate_keypair();
+        let victim_addr = crypto::pubkey_to_address(&victim.verifying_key()).unwrap();
+        let friend = crypto::generate_keypair();
+        let friend_addr = crypto::pubkey_to_address(&friend.verifying_key()).unwrap();
+        let from_new = |i: u64| signed_dm_envelope(&crypto::generate_keypair(), &victim_addr, now_ms() + i);
+
+        accepted(r.process_message(&from_new(1)));
+        accepted(r.process_message(&from_new(2)));
+        let next = from_new(3);
+        refused(r.process_message(&next), "unknown senders");
+        answer(&r, &victim, &friend_addr);
+        accepted(r.process_message(&signed_dm_envelope(&friend, &victim_addr, now_ms() + 4)));
+        refused(r.process_message(&next), "unknown senders");
+    }
+
+    #[test]
+    fn a_direct_message_counts_only_on_its_recipients_topic() {
+        let (r, _dir) = limited_router(2);
+        let raw = signed_dm_envelope(&crypto::generate_keypair(), "klv1victim", now_ms());
+        let mut budget = || true;
+        let other = crate::network::gossip::dm_topic("testnet", "klv1other");
+        assert!(matches!(r.process_gossip_message_budgeted(&raw, &other, &mut budget), RouteResult::Rejected(_)));
+        assert_eq!(r.storage.get_dm_recipient_count(b"klv1victim").unwrap(), 0);
+        let own = crate::network::gossip::dm_topic("testnet", "klv1victim");
+        accepted(r.process_gossip_message_budgeted(&raw, &own, &mut budget));
+    }
+
+    /// Anybody can replay a message that was refused and so is not remembered.
+    /// That must not use up the rate limit of the wallet that signed it.
+    #[test]
+    fn replays_of_a_refused_message_cost_its_sender_nothing() {
+        let (r, _dir) = limited_router(1);
+        let friend = crypto::generate_keypair();
+        let own = crate::network::gossip::dm_topic("testnet", "klv1victim");
+        let mut budget = || true;
+        let elsewhere = signed_dm_envelope(&friend, "klv1other", now_ms());
+        accepted(r.process_message(&signed_dm_envelope(&crypto::generate_keypair(), "klv1full", now_ms())));
+        let no_slot = signed_dm_envelope(&friend, "klv1full", now_ms());
+        for _ in 0..70 {
+            match r.process_gossip_message_budgeted(&elsewhere, &own, &mut budget) {
+                RouteResult::Rejected(why) => assert!(why.contains("another wallet's topic"), "{why}"),
+                other => panic!("expected a refusal, got {other:?}"),
+            }
+            refused(r.process_message(&no_slot), "unknown senders");
+        }
+        let real = signed_dm_envelope(&friend, "klv1victim", now_ms() + 1);
+        accepted(r.process_gossip_message_budgeted(&real, &own, &mut budget));
+    }
+
     #[test]
     fn dm_within_cap_is_accepted_and_increments_the_counter() {
         let (r, _dir) = router_with_cap(5);
@@ -12238,7 +12399,7 @@ mod dm_recipient_cap_tests {
     #[test]
     fn concurrent_dms_to_the_same_recipient_never_overshoot_the_cap() {
         // Security Audit follow-up (W11): `reserve_dm_recipient_slot` must
-        // check-and-increment atomically under `dm_recipient_cap_lock`. A
+        // check-and-increment atomically under `Storage::dm_inbox_lock`. A
         // separate-check-then-later-increment design let concurrent
         // `DirectMessage`s to the same recipient all pass the check before
         // any of them incremented, overshooting the cap. Prove it holds
@@ -13884,6 +14045,39 @@ mod private_join_gate_tests {
         rejected_with(r.process_message(&invite(&m, CID, &t.addr, now(), None, Some(g))), "only creator or moderators");
     }
 
+    /// l2-node 0.168.0: an invited wallet is no stranger to the inviter, and
+    /// only in that direction.
+    #[test]
+    fn an_invitation_makes_the_invited_wallet_a_contact() {
+        let (r, _d) = router_with_activation(1);
+        let (a, b) = (wallet(), wallet());
+        let conversation = crypto::compute_conversation_id(&a.addr, &b.addr);
+        let knows = |r: &MessageRouter, x: &W, y: &W| r.storage.dm_knows(&conversation, &x.addr, &y.addr).unwrap();
+
+        make_channel(&r, 7, &a.addr, 0);
+        make_channel(&r, CID, &a.addr, 2);
+        assert!(accepted(&r.process_message(&invite(&a, 7, &b.addr, now(), None, None))));
+        assert!(!knows(&r, &a, &b), "private channels only");
+
+        let raw = invite(&a, CID, &b.addr, now(), None, None);
+        assert!(matches!(r.process_message(&raw), RouteResult::Accepted { .. }));
+        assert!(knows(&r, &a, &b));
+        assert!(!knows(&r, &b, &a), "inviting somebody opens no way into their inbox");
+    }
+
+    #[test]
+    fn a_join_carries_the_invitation_to_the_inviters_other_nodes() {
+        let (r, _d) = router_with_activation(1);
+        let (a, b) = (wallet(), wallet());
+        let conversation = crypto::compute_conversation_id(&a.addr, &b.addr);
+        make_channel(&r, CID, &a.addr, 2);
+        let raw = invite(&a, CID, &b.addr, now(), None, None);
+        let joined = join(&b, CID, Some(raw), now());
+        assert!(matches!(r.process_message(&joined), RouteResult::Accepted { .. }));
+        assert!(r.storage.dm_knows(&conversation, &a.addr, &b.addr).unwrap());
+        assert!(!r.storage.dm_knows(&conversation, &b.addr, &a.addr).unwrap());
+    }
+
     #[test]
     fn invite_ingest_bad_expiry_and_oversized_grant_rejected() {
         let (r, _d) = enforced();
@@ -14401,6 +14595,12 @@ mod private_join_gate_tests {
         make_channel(&r2, CID, &c.addr, 2);
         let v2 = r2.verify_private_join(CID, &j.addr, join_ts, Some(&inv), false).unwrap();
         assert!(r2.federate_add_member(CID, &j.addr, join_ts, &v2).unwrap());
+        let knows = |w: &W| {
+            let conversation = crypto::compute_conversation_id(&w.addr, &j.addr);
+            r2.storage.dm_knows(&conversation, &w.addr, &j.addr).unwrap()
+        };
+        assert!(knows(&m), "the inviter knows the invited");
+        assert!(!knows(&c), "nobody else does");
     }
 
     #[test]
