@@ -15,6 +15,8 @@ use libp2p::Swarm;
 use tracing::{debug, warn};
 
 use super::behaviour::OgmaraBehaviour;
+use super::topic_limits::{MAX_LOCAL_DM_TOPICS, MAX_PRIVATE_CHANNEL_TOPICS, MAX_PUBLIC_CHANNEL_TOPICS};
+use crate::messages::types::is_public_channel_id;
 
 /// Build well-known topic paths with network prefix.
 pub fn topic_news_global(network_id: &str) -> String {
@@ -64,6 +66,8 @@ pub struct TopicManager {
     subscribed_channels: HashSet<u64>,
     /// Currently subscribed DM addresses.
     subscribed_dms: HashSet<String>,
+    /// Kinds of topics for which a reached limit was logged.
+    warned_full: HashSet<&'static str>,
 }
 
 impl TopicManager {
@@ -72,7 +76,18 @@ impl TopicManager {
             network_id: network_id.to_string(),
             subscribed_channels: HashSet::new(),
             subscribed_dms: HashSet::new(),
+            warned_full: HashSet::new(),
         }
+    }
+
+    /// Whether there is room for one more topic of a kind; logs once per kind
+    /// if not. Peers would ignore the whole list of a node above the limits, so
+    /// leaving one topic out is the lesser loss.
+    fn has_room(&mut self, kind: &'static str, used: usize, max: usize) -> bool {
+        if used >= max && self.warned_full.insert(kind) {
+            warn!(kind, max, "Topic limit reached; further topics of this kind get no live messages");
+        }
+        used < max
     }
 
     /// Return the network ID this manager uses for topic prefixes.
@@ -104,16 +119,30 @@ impl TopicManager {
         self.subscribe_topic(swarm, &topic);
     }
 
-    /// Subscribe to a channel's GossipSub topic.
+    /// Subscribe to a channel's GossipSub topic. `false` if the limit is
+    /// reached. Public and private channels have separate limits, so that
+    /// neither kind can crowd out the other.
     pub fn subscribe_channel(
         &mut self,
         swarm: &mut Swarm<OgmaraBehaviour>,
         channel_id: u64,
-    ) {
-        if self.subscribed_channels.insert(channel_id) {
-            let topic = channel_topic(&self.network_id, channel_id);
-            self.subscribe_topic(swarm, &topic);
+    ) -> bool {
+        if self.subscribed_channels.contains(&channel_id) {
+            return true;
         }
+        let public = is_public_channel_id(channel_id);
+        let (kind, max) = match public {
+            true => ("public channel", MAX_PUBLIC_CHANNEL_TOPICS),
+            false => ("private channel", MAX_PRIVATE_CHANNEL_TOPICS),
+        };
+        let used = self.subscribed_channels.iter().filter(|c| is_public_channel_id(**c) == public).count();
+        if !self.has_room(kind, used, max) {
+            return false;
+        }
+        self.subscribed_channels.insert(channel_id);
+        let topic = channel_topic(&self.network_id, channel_id);
+        self.subscribe_topic(swarm, &topic);
+        true
     }
 
     /// Subscribe to a user's DM topic.
@@ -122,6 +151,11 @@ impl TopicManager {
         swarm: &mut Swarm<OgmaraBehaviour>,
         address: &str,
     ) {
+        if self.subscribed_dms.contains(address)
+            || !self.has_room("direct message", self.subscribed_dms.len(), MAX_LOCAL_DM_TOPICS)
+        {
+            return;
+        }
         if self.subscribed_dms.insert(address.to_string()) {
             let topic = dm_topic(&self.network_id, address);
             self.subscribe_topic(swarm, &topic);

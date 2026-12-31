@@ -1042,7 +1042,8 @@ fn validate_budget_block(
 pub struct DmConfig {
     /// Max persistent DM-topic subscriptions this node maintains for its local
     /// users. When the cap is hit, the least-recently-active wallet is evicted
-    /// (LRU on `last_active_ms`) and its topic unsubscribed. Default 5000.
+    /// (LRU on `last_active_ms`) and its topic unsubscribed. Default and
+    /// maximum 2000 ([`MAX_LOCAL_DM_TOPICS`]); `0` or more becomes that.
     /// Bounds gossipsub subscription state + the startup re-subscribe cost.
     #[serde(default = "default_dm_max_local_subscriptions")]
     pub max_local_subscriptions: usize,
@@ -1119,8 +1120,12 @@ impl Default for DmConfig {
     }
 }
 
+/// Upper bound of `[dm] max_local_subscriptions` (l2-node 0.168.1): peers accept
+/// a bounded number of topics per node.
+pub const MAX_LOCAL_DM_TOPICS: usize = 2_000;
+
 fn default_dm_max_local_subscriptions() -> usize {
-    5000
+    MAX_LOCAL_DM_TOPICS
 }
 fn default_dm_retention_days() -> u64 {
     30
@@ -3500,6 +3505,15 @@ impl Config {
             "news_responder_budget_refill_per_hour",
             self.backfill.news_responder_budget_refill_per_hour,
         )?;
+        // Peers accept a bounded number of topics (l2-node 0.168.1).
+        let max_dm_topics = MAX_LOCAL_DM_TOPICS;
+        if self.dm.max_local_subscriptions == 0 || self.dm.max_local_subscriptions > max_dm_topics {
+            eprintln!(
+                "[config] dm.max_local_subscriptions = {} is not possible; using {max_dm_topics}",
+                self.dm.max_local_subscriptions,
+            );
+            self.dm.max_local_subscriptions = max_dm_topics;
+        }
         validate_burst_refill(
             "dm",
             "sync_responder_budget_burst",
@@ -4623,8 +4637,8 @@ auto_pin_on_interaction = true
 [dm]
 # DM offline store-and-forward (spec 03 §3.5.1, l2-node 0.69.0+)
 # Max persistent DM-topic subscriptions for this node's local users.
-# LRU-evicted on last_active_ms when exceeded. 0 = unbounded (test-only).
-max_local_subscriptions = 5000
+# LRU-evicted on last_active_ms when exceeded. At most 2000 (also used for 0).
+max_local_subscriptions = 2000
 # Days a DM row is retained (also bounds how far back dm-sync serves).
 # 0 = unlimited. Enforced by the DM retention reaper (W11, l2-node 0.101.0+).
 retention_days = 30
@@ -5728,6 +5742,16 @@ mod tests {
     }
 
     // --- v0.41 per-IP permit field ----------------------------------
+
+    #[test]
+    fn validate_bounds_the_local_dm_subscriptions() {
+        for (given, used) in [(0, MAX_LOCAL_DM_TOPICS), (MAX_LOCAL_DM_TOPICS + 1, MAX_LOCAL_DM_TOPICS), (7, 7)] {
+            let mut c: Config = toml::from_str(&Config::default_toml()).unwrap();
+            c.dm.max_local_subscriptions = given;
+            c.validate().unwrap();
+            assert_eq!(c.dm.max_local_subscriptions, used);
+        }
+    }
 
     #[test]
     fn validate_rejects_zero_per_ip_permits() {

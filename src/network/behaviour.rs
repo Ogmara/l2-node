@@ -30,7 +30,7 @@ pub struct OgmaraBehaviour {
     /// Connection limits to prevent resource exhaustion.
     pub connection_limits: libp2p::connection_limits::Behaviour,
     /// GossipSub for pub/sub message propagation.
-    pub gossipsub: gossipsub::Behaviour,
+    pub gossipsub: super::topic_limits::Gossipsub,
     /// Kademlia DHT for peer discovery and content routing.
     pub kademlia: kad::Behaviour<MemoryStore>,
     /// mDNS for local network peer discovery. Audit final pre-mainnet W33:
@@ -100,7 +100,11 @@ pub fn build_swarm(config: &Config, keypair: Keypair) -> Result<Swarm<OgmaraBeha
     let gossipsub_config = gossipsub::ConfigBuilder::default()
         .heartbeat_interval(Duration::from_secs(1))
         .validation_mode(gossipsub::ValidationMode::Strict)
-        .max_transmit_size(262144) // 256 KB max message
+        // The library's 16 KiB for control data also covers the topic list sent
+        // on connect. Not larger than needed: such data takes up to 100 times
+        // its size in memory when decoded (see `topic_limits`).
+        .max_transmit_size(super::topic_limits::MAX_FRAME_BYTES)
+        .max_control_message_size(super::topic_limits::MAX_FRAME_BYTES)
         .mesh_n(3)                 // target 3 peers in mesh (default: 6)
         .mesh_n_low(1)             // form mesh with as few as 1 peer (default: 5)
         .mesh_n_high(6)            // cap at 6 (default: 12)
@@ -137,9 +141,10 @@ pub fn build_swarm(config: &Config, keypair: Keypair) -> Result<Swarm<OgmaraBeha
         .build()
         .map_err(|e| anyhow::anyhow!("gossipsub config error: {}", e))?;
 
-    let mut gossipsub = gossipsub::Behaviour::new(
+    let mut gossipsub = super::topic_limits::Gossipsub::new_with_subscription_filter(
         MessageAuthenticity::Signed(keypair.clone()),
         gossipsub_config,
+        super::topic_limits::topic_filter(config.network_id()),
     )
     .map_err(|e| anyhow::anyhow!("gossipsub behaviour error: {}", e))?;
 

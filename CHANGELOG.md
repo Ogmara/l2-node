@@ -5,6 +5,37 @@ All notable changes to the Ogmara L2 node will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.168.1] - 2026-12-31
+
+### Fixed
+
+- **A node with more than 100 channels and local wallets lost messages from other nodes.** A node follows one gossip
+  topic per channel and one per local wallet, and since 0.130.1 a network library default made peers accept only 100
+  topics per node. Beyond that, new wallets got no direct messages sent through other nodes. After a reconnect peers
+  ignored the node's whole list, so it got no live messages at all, and with a longer list (about 180 wallets, or 300
+  to 400 channels) they closed the connection for live messages. A node now accepts up to 4,000 topics per peer.
+- The network statistics that a node collects every 30 seconds take far less time when it or its peers follow many
+  topics. They could have held up all network work.
+
+**Every node needs this update**, because the receiving side sets the limit: a node with more than 100 topics stays cut
+off from peers that still run an older version.
+
+### Changed
+
+- A node follows at most 700 public channels, 400 private channels and 2,000 local wallets, so that its list always
+  fits. Pinned channels come first. A channel beyond that gets no live messages, only the regular catch-up. If there
+  are more wallets, the ones that were away longest give way until they come back, as before.
+- `[dm] max_local_subscriptions` is 2,000 by default and at most (before: 5,000 and no upper limit). A higher value or
+  `0` in an existing configuration is read as 2,000, with a note at the start.
+
+### Security
+
+- Topics of other networks and topics longer than 128 characters are no longer remembered for a peer.
+
+Known limits: a channel that found no free topic gets one only after a restart or when someone subscribes to it again,
+even if another channel has left. Because lists may be longer now, hostile peers can make a node use more memory than
+before: about 1 GB in a test with 25 attacking connections while the node was busy.
+
 ## [0.168.0] - 2026-12-31
 
 ### Security

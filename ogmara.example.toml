@@ -373,8 +373,8 @@ auto_pin_on_interaction = true
 [dm]
 # DM offline store-and-forward (spec 03 §3.5.1, l2-node 0.69.0+)
 # Max persistent DM-topic subscriptions for this node's local users.
-# LRU-evicted on last_active_ms when exceeded. 0 = unbounded (test-only).
-max_local_subscriptions = 5000
+# LRU-evicted on last_active_ms when exceeded. At most 2000 (also used for 0).
+max_local_subscriptions = 2000
 # Days a DM row is retained (also bounds how far back dm-sync serves).
 # 0 = unlimited. Enforced by the DM retention reaper (W11, l2-node 0.101.0+).
 retention_days = 30

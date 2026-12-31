@@ -23,6 +23,7 @@ pub mod snapshot;
 pub mod snapshot_client;
 pub mod sync;
 pub mod onion_transport;
+pub mod topic_limits;
 pub mod tor;
 
 use std::collections::{HashMap, HashSet};
@@ -3250,10 +3251,14 @@ impl NetworkService {
     /// racing to whichever answers first, we compare their first-page
     /// responses and commit to whoever reported the most — see
     /// `finalize_reconcile_comparison`.
-    pub fn subscribe_channel(&mut self, channel_id: u64) {
-        self.topics
+    ///
+    /// Returns `false` if the topic limit left the channel without live
+    /// messages; the backfill runs either way.
+    pub fn subscribe_channel(&mut self, channel_id: u64) -> bool {
+        let subscribed = self.topics
             .subscribe_channel(&mut self.swarm, channel_id);
         self.maybe_trigger_backfill(channel_id);
+        subscribed
     }
 
     /// Subscribe to a user's DM topic.
@@ -3463,30 +3468,46 @@ impl NetworkService {
             // A read error falls back to today's behavior: subscribe.
             Ok(false) | Err(_) => {
                 self.lifecycle_unsubscribed.remove(&channel_id);
-                self.subscribe_channel(channel_id);
-                info!(channel_id, "Auto-subscribed to channel topic (chain discovery)");
+                if self.subscribe_channel(channel_id) {
+                    info!(channel_id, "Auto-subscribed to channel topic (chain discovery)");
+                }
             }
         }
     }
 
-    /// Startup: subscribe every channel in `CHANNELS` (up to 100k) except a
-    /// private channel with a lifecycle row, then every pinned channel
-    /// (always — pinned channels are never affected by the lifecycle).
+    /// Startup: subscribe every pinned channel (always — pinned channels are
+    /// never affected by the lifecycle, and come first because the number of
+    /// topics is limited), then every channel in `CHANNELS` (up to 100k)
+    /// except a private channel with a lifecycle row.
     /// Returns how many stored channels were subscribed.
     pub fn subscribe_stored_channels(&mut self, pinned: &[u64]) -> u64 {
         let mut count = 0u64;
+        // Never in `lifecycle_unsubscribed` — except one whose purge started
+        // before the pin and is still running (it finishes;
+        // `lifecycle_blocks_subscription` keeps it off meanwhile).
+        for &channel_id in pinned {
+            if matches!(self.storage.private_channel_purge_in_progress(channel_id), Ok(true)) {
+                self.lifecycle_unsubscribed.insert(channel_id);
+                continue;
+            }
+            self.lifecycle_unsubscribed.remove(&channel_id);
+            self.subscribe_channel(channel_id);
+        }
         match self.storage.prefix_iter_cf(crate::storage::schema::cf::CHANNELS, &[], 100_000) {
             Ok(entries) => {
                 for (key, _) in &entries {
                     let Ok(id_bytes) = <[u8; 8]>::try_from(key.as_slice()) else { continue };
                     let channel_id = u64::from_be_bytes(id_bytes);
+                    if pinned.contains(&channel_id) {
+                        count += u64::from(self.topics.is_channel_subscribed(channel_id));
+                        continue;
+                    }
                     match self.storage.lifecycle_blocks_subscription(channel_id) {
                         Ok(true) => {
                             self.lifecycle_unsubscribed.insert(channel_id);
                         }
                         Ok(false) | Err(_) => {
-                            self.subscribe_channel(channel_id);
-                            count += 1;
+                            count += u64::from(self.subscribe_channel(channel_id));
                         }
                     }
                 }
@@ -3498,18 +3519,6 @@ impl NetworkService {
                 count = self.lifecycle_unsubscribed.len(),
                 "Not subscribing private channels pending local cleanup (no local member)"
             );
-        }
-        // Pinned channels (may overlap with above; subscribe_channel is
-        // idempotent). Never in `lifecycle_unsubscribed` — except one whose
-        // purge started before the pin and is still running (it finishes;
-        // `lifecycle_blocks_subscription` keeps it off meanwhile).
-        for &channel_id in pinned {
-            if matches!(self.storage.private_channel_purge_in_progress(channel_id), Ok(true)) {
-                self.lifecycle_unsubscribed.insert(channel_id);
-                continue;
-            }
-            self.lifecycle_unsubscribed.remove(&channel_id);
-            self.subscribe_channel(channel_id);
         }
         count
     }
@@ -3571,9 +3580,6 @@ impl NetworkService {
                 }
             };
 
-            // Subscribe (idempotent in the topic layer).
-            self.subscribe_dm(wallet);
-
             // Record BEFORE eviction so the just-registered wallet is protected
             // from being chosen as the LRU victim of its own insertion.
             self.local_dm_users_seen.insert(wallet.to_string(), now);
@@ -3583,6 +3589,10 @@ impl NetworkService {
             if is_new {
                 self.evict_local_dm_users_over_cap(wallet);
             }
+
+            // Subscribe (idempotent in the topic layer), after the eviction
+            // made room.
+            self.subscribe_dm(wallet);
         }
 
         // Lazily backfill missed DMs for this wallet, once per process (self-
@@ -3597,7 +3607,7 @@ impl NetworkService {
     /// the throttle would short-circuit and the user would silently stop
     /// receiving cross-node DMs until restart). `protect` is the wallet we just
     /// registered — never evict it as the victim of its own insertion. A cap of 0
-    /// disables the bound (unbounded — not recommended outside tiny test fleets).
+    /// disables the bound; the config never passes it (l2-node 0.168.1).
     fn evict_local_dm_users_over_cap(&mut self, protect: &str) {
         let cap = self.dm_config.max_local_subscriptions;
         if cap == 0 {
@@ -5115,16 +5125,22 @@ impl NetworkService {
         // us — joined with the direction map below for the peer-
         // telemetry view.
         let mut mesh_topic_count: HashMap<PeerId, usize> = HashMap::new();
+        // Walk the peers' topics once, not once per topic of ours: this runs on
+        // the event loop, and peers choose how many topics they announce.
+        let mut subscriber_count: HashMap<&libp2p::gossipsub::TopicHash, usize> =
+            gossipsub.topics().map(|t| (t, 0)).collect();
+        for topic_hash in gossipsub.all_peers().flat_map(|(_, topics)| topics) {
+            if let Some(count) = subscriber_count.get_mut(topic_hash) {
+                *count += 1;
+            }
+        }
         for topic_hash in gossipsub.topics() {
             let mesh_size = gossipsub.mesh_peers(topic_hash).count();
             total_mesh_slots += mesh_size;
             for mesh_peer in gossipsub.mesh_peers(topic_hash) {
                 *mesh_topic_count.entry(*mesh_peer).or_insert(0) += 1;
             }
-            let subscribers = gossipsub
-                .all_peers()
-                .filter(|(_, topics)| topics.iter().any(|t| *t == topic_hash))
-                .count();
+            let subscribers = subscriber_count[topic_hash];
             if mesh_size == 0 && subscribers == 0 {
                 continue;
             }
@@ -5902,7 +5918,11 @@ impl NetworkService {
         users.sort_unstable_by(|a, b| b.0.cmp(&a.0));
         let cap = self.dm_config.max_local_subscriptions;
         if cap > 0 && users.len() > cap {
-            users.truncate(cap);
+            // Surplus rows (the limit was higher before) would count as known
+            // wallets without a topic. Without a row they enrol again as new.
+            for (_, wallet) in users.split_off(cap) {
+                let _ = self.storage.delete_cf(schema::cf::LOCAL_DM_USERS, wallet.as_bytes());
+            }
         }
         let count = users.len();
         for (_, wallet) in users {
@@ -12051,6 +12071,57 @@ mod backfill_throttle_tests {
             assert!(a.topics.is_channel_subscribed(cid), "{cid} must be subscribed");
             assert!(!a.lifecycle_unsubscribed.contains(&cid));
         }
+    }
+
+    #[tokio::test]
+    async fn a_flood_of_public_channels_leaves_pinned_and_private_ones_their_topics() {
+        let (mut a, _d) = service().await;
+        let max = topic_limits::MAX_PUBLIC_CHANNEL_TOPICS as u64;
+        let (private, pinned) = ((1u64 << 40) + 20, max + 10);
+        put_private_channel(&a.storage, private);
+        for cid in 1..=pinned {
+            a.storage.put_cf(schema::cf::CHANNELS, &cid.to_be_bytes(), br#"{"channel_type":0}"#).unwrap();
+        }
+        assert_eq!(a.subscribe_stored_channels(&[pinned]), max + 1);
+        assert!(a.topics.is_channel_subscribed(pinned));
+        assert!(a.topics.is_channel_subscribed(private));
+        assert!(!a.topics.is_channel_subscribed(max), "the pinned one took its place");
+        assert!(a.subscribe_channel((1u64 << 40) + 21), "a later private channel still gets one");
+    }
+
+    #[tokio::test]
+    async fn returning_and_new_wallets_get_a_topic_after_the_limit_was_lowered() {
+        let (mut a, _d) = service().await;
+        a.dm_config.max_local_subscriptions = 3;
+        let w = |i: u64| format!("klv1wallet{i}");
+        for i in 0..6 {
+            let row = schema::encode_local_dm_user(i, i);
+            a.storage.put_cf(schema::cf::LOCAL_DM_USERS, w(i).as_bytes(), &row).unwrap();
+        }
+        a.resubscribe_local_dm_users();
+        let dm_topics = |a: &NetworkService| -> HashSet<String> {
+            let topics = a.swarm.behaviour().gossipsub.topics();
+            topics.filter_map(|t| Some(t.as_str().split_once("/v1/dm/")?.1.to_string())).collect()
+        };
+        assert_eq!(dm_topics(&a), HashSet::from([w(3), w(4), w(5)]), "the latest three");
+        for i in [0, 1, 2, 9] {
+            a.register_local_dm_user(&w(i), None);
+            assert!(dm_topics(&a).contains(&w(i)), "wallet {i} has its topic");
+            assert_eq!(dm_topics(&a).len(), 3);
+            assert_eq!(a.storage.prefix_iter_cf(schema::cf::LOCAL_DM_USERS, &[], 100).unwrap().len(), 3);
+        }
+    }
+
+    #[tokio::test]
+    async fn mesh_stats_count_the_subscribers_of_our_topics() {
+        let (mut a, _da, mut b, _db) = connected_pair_subscribed(CID).await;
+        subscribe_remote(&mut a, &mut b, CID + 1).await;
+        a.subscribe_channel(CID);
+        a.refresh_mesh_stats();
+        let stats = a.mesh_stats.read().unwrap().clone();
+        let of = |cid| stats.topics.iter().find(|t| t.topic == gossip::channel_topic(a.topics.network_id(), cid));
+        assert_eq!(of(CID).map(|t| t.subscribers), Some(1));
+        assert!(of(CID + 1).is_none(), "not our topic");
     }
 
     #[tokio::test]
