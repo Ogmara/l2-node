@@ -313,6 +313,11 @@ impl Storage {
             }
             let member_key = super::schema::encode_channel_member_key(c.channel_id, &c.creator);
             self.put_cf(cf::CHANNEL_MEMBERS, &member_key, br#"{"joined_at":0,"role":"creator"}"#)?;
+            self.put_cf(
+                cf::CHANNELS_BY_MEMBER,
+                &super::schema::encode_wallet_channel_key(c.creator.as_bytes(), c.channel_id),
+                &[],
+            )?;
             self.mark_channel_creator_verified(c.channel_id, now)?;
             counts.1 += 1;
         }

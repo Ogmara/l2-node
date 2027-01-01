@@ -1995,52 +1995,80 @@ fn merge_candidates(
     merged.into_iter().map(CandidateEntry::into_json).collect()
 }
 
-/// GET /api/v1/channels
+/// Query of `GET /api/v1/channels`.
+#[derive(Debug, Deserialize)]
+pub struct ChannelListParams {
+    pub page: Option<u32>,
+    pub limit: Option<u32>,
+    /// Channel id cursor: public channels with a higher id (l2-node 0.169.0+).
+    /// Wins over `page`.
+    pub after: Option<u64>,
+    /// Only channels whose slug or display name contains this text
+    /// (l2-node 0.169.0+).
+    pub q: Option<String>,
+}
+
+/// Longest accepted `q`, in bytes.
+const MAX_CHANNEL_QUERY: usize = 128;
+
+/// GET /api/v1/channels — list channels.
 ///
-/// Returns public/read-public channels for everyone. Private channels (type 2)
-/// are only included for authenticated users who are a member of that channel.
+/// Public channels in id order, a page at a time. The first page also holds
+/// every channel the authenticated caller is a member of, private ones
+/// included, on top of `limit`: they must not depend on how many channels the
+/// node knows (before 0.169.0 the node cut the list first and filtered
+/// afterwards). `next_after` is the cursor of the next page, `null` at the
+/// end; a search can return an empty page that has a cursor.
 pub async fn list_channels(
     Extension(state): Extension<Arc<AppState>>,
     auth_user: Option<Extension<AuthUser>>,
-    Query(params): Query<PaginationParams>,
+    Query(params): Query<ChannelListParams>,
 ) -> impl IntoResponse {
-    let limit = params.limit.unwrap_or(20).min(100) as usize;
+    use crate::storage::channel_list as list;
 
-    match state
-        .storage
-        .prefix_iter_cf(cf::CHANNELS, &[], limit)
-    {
-        Ok(entries) => {
-            let caller = auth_user.as_ref().map(|u| u.address.as_str());
+    let limit = params.limit.unwrap_or(20).clamp(1, 100) as usize;
+    let page = params.page.unwrap_or(1).max(1);
+    let needle = params.q.as_deref().map(|q| q.trim().to_lowercase()).filter(|q| !q.is_empty());
+    if needle.as_ref().is_some_and(|q| q.len() > MAX_CHANNEL_QUERY) {
+        return (StatusCode::BAD_REQUEST, "q too long").into_response();
+    }
+    let skip = if params.after.is_some() { 0 } else { (page as usize - 1).saturating_mul(limit) };
+    if skip > list::PAGE_OFFSET_CAP {
+        return (StatusCode::BAD_REQUEST, "page too high, use after").into_response();
+    }
+    let first = params.after.is_none() && page == 1;
+    let caller = auth_user.as_ref().map(|u| u.address.clone());
 
-            let channels: Vec<serde_json::Value> = entries
-                .iter()
-                .filter_map(|(_, v)| serde_json::from_slice::<serde_json::Value>(v).ok())
-                .filter(|ch| {
-                    if !is_private_channel(ch) {
-                        return true;
-                    }
-                    // Private: only show if caller is a member
-                    let Some(addr) = caller else { return false };
-                    let Some(id) = ch.get("channel_id").and_then(|v| v.as_u64()) else { return false };
-                    let member_key = crate::storage::schema::encode_channel_member_key(id, addr);
-                    state.storage.exists_cf(cf::CHANNEL_MEMBERS, &member_key).unwrap_or(false)
-                })
-                .map(strip_channel_verification_fields)
-                .collect();
-            let total = channels.len();
-            Json(serde_json::json!({
-                "channels": channels,
-                "total": total,
-                "page": params.page.unwrap_or(1),
-            }))
-            .into_response()
+    // Up to several thousand rows are read and parsed: not on the async threads.
+    let result = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        let found = state.storage.channels_for_caller(
+            caller.as_deref(),
+            first,
+            params.after.unwrap_or(0),
+            skip,
+            limit,
+            needle.as_deref(),
+        )?;
+        let channels: Vec<_> = found.channels.into_iter().map(strip_channel_verification_fields).collect();
+        Ok((channels, found.next_after))
+    })
+    .await;
+
+    match result {
+        Ok(Ok((channels, next_after))) => Json(serde_json::json!({
+            "total": channels.len(),
+            "channels": channels,
+            "page": page,
+            "next_after": next_after,
+        }))
+        .into_response(),
+        Ok(Err(e)) => {
+            tracing::error!(error = %e, "Failed to list channels");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response()
         }
         Err(e) => {
-            {
-                tracing::error!(error = %e, "Storage error in API handler");
-                (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
-            }
+            tracing::error!(error = %e, "Listing channels did not finish");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response()
         }
     }
 }
@@ -2526,46 +2554,29 @@ fn require_channel_access(
     }
 }
 
-/// GET /api/v1/channels/by-slug/:slug — resolve a channel by its slug (public).
+/// GET /api/v1/channels/by-slug/:slug — the PUBLIC channel registered on chain
+/// under this slug, or 404.
 ///
-/// Lets a browser learn a freshly-created channel's SC-assigned `channel_id`
-/// WITHOUT calling Klever's RPC directly (CORS-blocked). The chain scanner
-/// records the channel (slug + channel_id) once it sees the on-chain creation,
-/// so the client polls this until it resolves. Scans the bounded CHANNELS set
-/// for a matching slug and returns the channel metadata (incl. `channel_id`),
-/// or 404 if not yet known.
+/// Only the contract hands out slugs. A private channel's slug is its
+/// creator's free choice and not unique, so private channels are never
+/// returned, not even to members (before 0.169.0 they were, and a client that
+/// looked for its new public channel could get a private one).
 pub async fn channel_by_slug(
     Extension(state): Extension<Arc<AppState>>,
-    auth_user: Option<Extension<AuthUser>>,
     Path(slug): Path<String>,
 ) -> impl IntoResponse {
-    let rows = match state.storage.prefix_iter_cf(cf::CHANNELS, &[], 100_000) {
-        Ok(r) => r,
-        Err(e) => {
-            tracing::error!(error = %e, "channel_by_slug: CHANNELS iteration failed");
-            return (StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
-                .into_response();
+    match tokio::task::spawn_blocking(move || state.storage.public_channel_by_slug(&slug)).await {
+        Ok(Ok(Some(meta))) => Json(strip_channel_verification_fields(meta)).into_response(),
+        Ok(Ok(None)) => (StatusCode::NOT_FOUND, "channel not found").into_response(),
+        Ok(Err(e)) => {
+            tracing::error!(error = %e, "channel_by_slug failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
         }
-    };
-    let caller = auth_user.as_ref().map(|u| u.address.as_str());
-    for (_key, value) in rows {
-        if let Ok(meta) = serde_json::from_slice::<serde_json::Value>(&value) {
-            if meta.get("slug").and_then(|s| s.as_str()) == Some(slug.as_str()) {
-                let channel_id = meta
-                    .get("channel_id")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
-                // Respect private-channel access (same rule as get_channel):
-                // don't leak a private channel's metadata to non-members. 404
-                // looks identical to "unknown slug", so existence isn't leaked.
-                if !check_channel_access(&state, &meta, channel_id, caller) {
-                    return (StatusCode::NOT_FOUND, "channel not found").into_response();
-                }
-                return Json(strip_channel_verification_fields(meta)).into_response();
-            }
+        Err(e) => {
+            tracing::error!(error = %e, "channel_by_slug did not finish");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
         }
     }
-    (StatusCode::NOT_FOUND, "channel not found").into_response()
 }
 
 /// GET /api/v1/channels/:channel_id — extended response with moderators, pins, member_count
@@ -8215,7 +8226,14 @@ fn counts_toward_generic_unread(input: UnreadDecisionInput) -> bool {
     !input.via_button || input.viewer_is_mentioned
 }
 
-/// GET /api/v1/channels/unread — get unread message counts for all channels.
+/// Most messages one unread request loads and decodes, shared evenly by its
+/// channels (at most 100 each): with more than 200 channels each count stops
+/// earlier, but none is left out.
+const UNREAD_MESSAGE_BUDGET: usize = 20_000;
+
+/// GET /api/v1/channels/unread — unread message counts of the caller's
+/// channels, the channels it has opened, and the first public ones
+/// (`Storage::unread_channel_ids`).
 ///
 /// For each channel, compares the user's read cursor (last_read_ts) against
 /// the latest messages in that channel. Also reports a per-channel count of
@@ -8224,9 +8242,19 @@ pub async fn get_unread_counts(
     Extension(state): Extension<Arc<AppState>>,
     Extension(auth_user): Extension<AuthUser>,
 ) -> impl IntoResponse {
-    // Get all channels
-    let channels = match state.storage.prefix_iter_cf(cf::CHANNELS, &[], 100) {
-        Ok(entries) => entries,
+    // Thousands of reads at worst: not on the async threads.
+    match tokio::task::spawn_blocking(move || unread_counts(&state, &auth_user)).await {
+        Ok(response) => response,
+        Err(e) => {
+            tracing::error!(error = %e, "Counting unread messages did not finish");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response()
+        }
+    }
+}
+
+fn unread_counts(state: &AppState, auth_user: &AuthUser) -> axum::response::Response {
+    let channels = match state.storage.unread_channel_ids(&auth_user.address) {
+        Ok(ids) => ids,
         Err(e) => {
             tracing::error!(error = %e, "Failed to list channels for unread");
             return (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response();
@@ -8235,23 +8263,16 @@ pub async fn get_unread_counts(
 
     let mut unread: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
     let mut mentions: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
+    let per_channel = (UNREAD_MESSAGE_BUDGET / channels.len().max(1)).clamp(1, 100);
 
-    for (key, value) in &channels {
-        // Channel keys are channel_id as u64 BE bytes
-        if key.len() < 8 { continue; }
-        let channel_id = u64::from_be_bytes(key[..8].try_into().unwrap_or([0u8; 8]));
-
-        // Skip private channels the user isn't a member of. Fail CLOSED: if the
-        // channel record won't parse, skip it entirely rather than counting its
-        // unread (a corrupt private-channel record must not leak activity to a
-        // non-member). Matches the WS broadcast privacy guard.
-        match serde_json::from_slice::<serde_json::Value>(value) {
-            Ok(meta) => {
-                if !check_channel_access(&state, &meta, channel_id, Some(&auth_user.address)) {
-                    continue;
-                }
-            }
-            Err(_) => continue,
+    for channel_id in channels {
+        // Skip private channels the user isn't a member of. Fail CLOSED: a
+        // record that is missing or won't parse is skipped entirely (a corrupt
+        // private-channel record must not leak activity to a non-member).
+        // Matches the WS broadcast privacy guard.
+        match state.storage.channel_meta(channel_id) {
+            Ok(Some(meta)) if check_channel_access(state, &meta, channel_id, Some(&auth_user.address)) => {}
+            _ => continue,
         }
 
         // Get the user's read cursor for this channel
@@ -8288,7 +8309,7 @@ pub async fn get_unread_counts(
         if let Ok(msgs) =
             state
                 .storage
-                .prefix_iter_cf_after(cf::CHANNEL_MSGS, &seek_key, &prefix, 100)
+                .prefix_iter_cf_after(cf::CHANNEL_MSGS, &seek_key, &prefix, per_channel)
         {
             let mut count = 0u64;
             let mut mention_count = 0u64;
@@ -8559,14 +8580,10 @@ pub async fn export_account(
     // --- Channel Memberships ---
     let channels = state
         .storage
-        .prefix_iter_cf(cf::CHANNELS, &[], 10_000)
+        .member_channel_ids(address, 50_000)
         .unwrap_or_default();
     let mut memberships = Vec::new();
-    for (key, value) in &channels {
-        if key.len() < 8 {
-            continue;
-        }
-        let channel_id = u64::from_be_bytes(key[..8].try_into().unwrap_or([0u8; 8]));
+    for channel_id in channels {
         let member_key =
             crate::storage::schema::encode_channel_member_key(channel_id, address);
         if state
@@ -8574,8 +8591,11 @@ pub async fn export_account(
             .exists_cf(cf::CHANNEL_MEMBERS, &member_key)
             .unwrap_or(false)
         {
-            let slug = serde_json::from_slice::<serde_json::Value>(value)
+            let slug = state
+                .storage
+                .channel_meta(channel_id)
                 .ok()
+                .flatten()
                 .and_then(|v| v.get("slug").and_then(|s| s.as_str()).map(String::from))
                 .unwrap_or_default();
 

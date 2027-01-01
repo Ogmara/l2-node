@@ -5,6 +5,27 @@ All notable changes to the Ogmara L2 node will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.169.0] - 2027-01-01
+
+### Fixed
+
+- **Your own channels no longer disappear from the channel list when a node knows many channels.** The node read the first
+  50 or so channels and only then removed the private ones you may not see. Private channels come last in that order, and
+  private channels of other users counted too. The first page now always holds every channel you are a member of (up to
+  2,000), on top of the public ones. Apps that are already installed benefit without an update.
+- **Unread counts cover all your channels** (up to 1,000) instead of the first 100 that the node stores. With more
+  than 200 channels the single counts stop below 99.
+- `page` works in `GET /api/v1/channels`; it was ignored.
+- `GET /api/v1/channels/by-slug/{slug}` returns only the public channel that the contract has registered under that name.
+  It could return a private channel of yours with the same name, or one that the chain had not confirmed.
+- The data export lists all your channel memberships, also on nodes with more than 10,000 channels.
+
+### Added
+
+- `GET /api/v1/channels`: `after` and `next_after` to page through any number of public channels, and `q` to search slugs
+  and display names.
+- An index of channels by member, checked at every start (about 3 seconds for 500,000 memberships).
+
 ## [0.168.1] - 2026-12-31
 
 ### Fixed

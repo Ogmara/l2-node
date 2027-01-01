@@ -306,14 +306,18 @@ impl Storage {
         let channels_cf = self.cf_handle(cf::CHANNELS)?;
         let mut batch = WriteBatch::default();
         batch.delete_cf(&members_cf, &device_key);
+        let index = self.cf_handle(cf::CHANNELS_BY_MEMBER)?;
+        batch.delete_cf(&index, schema::encode_wallet_channel_key(device.as_bytes(), channel_id));
         if joins {
             batch.put_cf(&members_cf, &wallet_key, &row);
+            batch.put_cf(&index, schema::encode_wallet_channel_key(wallet.as_bytes(), channel_id), []);
         } else if let Some(obj) = meta.as_object_mut() {
             // One row fewer; a moved row leaves the count as it is.
             let count = obj.get("member_count").and_then(|v| v.as_u64()).unwrap_or(0);
             obj.insert("member_count".into(), serde_json::json!(count.saturating_sub(1)));
             batch.put_cf(&channels_cf, channel_id.to_be_bytes(), serde_json::to_vec(&meta)?);
         }
+        drop(index);
         drop(members_cf);
         drop(channels_cf);
         self.write_batch(batch)?;

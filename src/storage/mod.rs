@@ -4,6 +4,7 @@
 
 pub mod anchored_state;
 pub mod channel_lifecycle;
+pub mod channel_list;
 pub mod channel_purge;
 pub mod device_members;
 pub mod dm_inbox;

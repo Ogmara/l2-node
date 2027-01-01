@@ -1308,6 +1308,11 @@ impl ChainScanner {
                     });
                     if let Ok(member_bytes) = serde_json::to_vec(&member_record) {
                         let _ = self.storage.put_cf(cf::CHANNEL_MEMBERS, &member_key, &member_bytes);
+                        let _ = self.storage.put_cf(
+                            cf::CHANNELS_BY_MEMBER,
+                            &crate::storage::schema::encode_wallet_channel_key(creator.as_bytes(), channel_id),
+                            &[],
+                        );
                     }
 
                     // W14: this on-chain scan is the first time this channel_id's

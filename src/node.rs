@@ -2253,6 +2253,14 @@ impl Node {
             Err(e) => warn!(error = %e, "Failed to purge retired CHANNEL_INVITES rows"),
         }
 
+        // Index "channels of a wallet" (l2-node 0.169.0). Must finish before
+        // the API answers, or users would miss channels.
+        match storage.rebuild_channels_by_member() {
+            Ok((0, 0)) => {}
+            Ok((added, removed)) => info!(added, removed, "Index of channels by member updated"),
+            Err(e) => warn!(error = %e, "Updating the index of channels by member failed; channel lists may be incomplete until the next start"),
+        }
+
         // Private-channel lifecycle (l2-node 0.149.0). Never fatal — every
         // failure only means "schedule nothing / keep everything":
         // 1. policy (grace + pinned set) before any membership write;

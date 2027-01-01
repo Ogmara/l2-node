@@ -60,6 +60,12 @@ pub mod cf {
     /// never data. NODE-LOCAL; not in snapshot `DOMAIN_CFS` and not
     /// droppable.
     pub const LOCAL_CHANNEL_HOMES_BY_WALLET: &str = "local_channel_homes_by_wallet";
+    /// (address, 0xFF, channel_id_be8) → () — address-keyed secondary index of
+    /// `CHANNEL_MEMBERS` (l2-node 0.169.0, `storage::channel_list`), so "the
+    /// channels of this wallet" needs no walk over all channels. A candidate
+    /// set only: every hit is checked against `CHANNEL_MEMBERS`. Repaired at
+    /// every start. NODE-LOCAL; not in snapshot `DOMAIN_CFS`.
+    pub const CHANNELS_BY_MEMBER: &str = "channels_by_member";
     /// channel_id_be8 → JSON `PrivateChannelLifecycleRow` — a private
     /// channel this node no longer has a local member for (or that its
     /// creator deleted), pending local cleanup (l2-node 0.149.0,
@@ -693,6 +699,7 @@ pub mod cf {
         ANCHORED_REPAIR,
         LOCAL_CHANNEL_HOMES,
         LOCAL_CHANNEL_HOMES_BY_WALLET,
+        CHANNELS_BY_MEMBER,
         PRIVATE_CHANNEL_LIFECYCLE,
         PRIVATE_CHANNEL_SYNC_RESUME,
     ];
@@ -1512,8 +1519,14 @@ pub fn encode_local_channel_home_wallet_key(wallet: &[u8], channel_id: u64) -> V
     key
 }
 
+/// Encode a `(wallet, 0xFF, channel_id_be8)` key, e.g. for
+/// `CHANNELS_BY_MEMBER`.
+pub fn encode_wallet_channel_key(wallet: &[u8], channel_id: u64) -> Vec<u8> {
+    encode_local_channel_home_wallet_key(wallet, channel_id)
+}
+
 /// Split a `(wallet, 0xFF, channel_id_be8)` key (`LOCAL_CHANNEL_FED`,
-/// `LOCAL_CHANNEL_HOMES_BY_WALLET`) into `(wallet bytes, channel_id)`.
+/// `LOCAL_CHANNEL_HOMES_BY_WALLET`, `CHANNELS_BY_MEMBER`) into `(wallet bytes, channel_id)`.
 /// `None` for a key of any other shape.
 pub fn decode_wallet_channel_key(key: &[u8]) -> Option<(&[u8], u64)> {
     if key.len() < 10 {

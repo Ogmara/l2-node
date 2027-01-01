@@ -1240,6 +1240,13 @@ impl Storage {
                         if let Err(e) = self.delete_cf(cf_name, key) {
                             tracing::warn!(channel_id, cf = cf_name, error = %e, "channel cleanup: delete failed");
                         }
+                        if cf_name == cf::CHANNEL_MEMBERS {
+                            // An entry left behind is harmless (see `channel_list`).
+                            let _ = self.delete_cf(
+                                cf::CHANNELS_BY_MEMBER,
+                                &super::schema::encode_wallet_channel_key(&key[8..], channel_id),
+                            );
+                        }
                     }
                 }
                 Err(e) => {
@@ -1995,6 +2002,11 @@ impl Storage {
         let channels_cf = self.cf_handle(cf::CHANNELS)?;
         let mut batch = WriteBatch::default();
         batch.put_cf(&members_cf, &member_key, &record_bytes);
+        batch.put_cf(
+            &self.cf_handle(cf::CHANNELS_BY_MEMBER)?,
+            super::schema::encode_wallet_channel_key(address.as_bytes(), channel_id),
+            [],
+        );
         if let Ok(mut meta) = serde_json::from_slice::<serde_json::Value>(&channel_data) {
             // Code Audit follow-up: `meta["member_count"] = ...` (`IndexMut`)
             // PANICS if `meta` decoded as valid-but-non-object JSON (the chain
@@ -2105,6 +2117,10 @@ impl Storage {
         let was_member = self.exists_cf(cf::CHANNEL_MEMBERS, &member_key)?;
         let mut batch = WriteBatch::default();
         batch.delete_cf(&members_cf, &member_key);
+        batch.delete_cf(
+            &self.cf_handle(cf::CHANNELS_BY_MEMBER)?,
+            super::schema::encode_wallet_channel_key(address.as_bytes(), channel_id),
+        );
         let mut lifecycle_staged = false;
 
         let channel_data = self.get_cf(cf::CHANNELS, &channel_key)?;
